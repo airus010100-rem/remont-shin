@@ -1,6 +1,8 @@
-// Учёт ремонта шин — правила движения шины (версия 1.0, 20.11.2026).
+// Учёт ремонта шин — правила движения шины (версия 1.1, 03.12.2026).
 // Этот файл один и тот же в телефоне (logic.js) и на сервере (вставлен в Code.gs).
 // Телефон применяет действие сразу (работает без интернета), сервер — когда действие до него дошло.
+// 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), исправление данных карточки,
+//      партия шин (одна приёмка — несколько карточек с общим номером П-…; действия над партией = действия над каждой шиной).
 var L = (function () {
   var S = {
     NEW: 'Принята — ждёт осмотра',
@@ -12,9 +14,14 @@ var L = (function () {
     PAY: 'Готова — ждёт оплаты',
     ISSUE: 'К выдаче',
     DONE: 'Выдана',
-    UTILIZED: 'Утилизирована'
+    UTILIZED: 'Утилизирована',
+    SENT: 'Отправлена в ТК'
   };
-  var FINAL = [S.DONE, S.UTILIZED];
+  var FINAL = [S.DONE, S.UTILIZED, S.SENT];
+  var EDITORS = ['Менеджер', 'Мастер', 'Кладовщик', 'Руководитель', 'Администратор'];
+  // Поля карточки, которые можно исправить, и как они называются в истории.
+  var EDIT_FIELDS = { size: 'Размер', group: 'Группа прайса', tire: 'Шина', serial: 'Серийный №', disk: 'На диске',
+    wait: 'Машина ждёт', approx: 'Примерная цена', note: 'Заметка' };
   var ROLES = ['Менеджер', 'Мастер', 'Шиномонтажник', 'Кладовщик', 'Руководитель', 'Администратор'];
   var PAY = ['не оплачено', 'предоплата', 'оплачено', 'без оплаты'];
   var METHODS = ['наличные', 'перевод', 'безнал'];
@@ -37,7 +44,7 @@ var L = (function () {
 
   // Кто какие действия может делать и из какого статуса.
   var RULES = {
-    client: { roles: ['Менеджер', 'Мастер', 'Шиномонтажник', 'Руководитель'] },
+    client: { roles: ['Менеджер', 'Мастер', 'Шиномонтажник', 'Кладовщик', 'Руководитель', 'Администратор'] },
     create: { roles: ['Мастер', 'Менеджер', 'Руководитель'] },
     inspect: { roles: ['Мастер'], from: [S.NEW] },
     agree: { roles: ['Менеджер', 'Руководитель'], from: [S.AGREE] },
@@ -47,15 +54,21 @@ var L = (function () {
     done: { roles: ['Мастер'], from: [S.REPAIR] },
     check: { roles: ['Мастер'], from: [S.CHECK] },
     pay: { roles: ['Менеджер', 'Руководитель'] },
-    issue: { roles: ['Мастер'], from: [S.ISSUE] },
+    issue: { roles: ['Мастер', 'Менеджер', 'Кладовщик', 'Руководитель'], from: [S.ISSUE, S.PAY] },
     reassign: { roles: ['Руководитель'] },
+    edit: { roles: EDITORS },
     comment: { roles: ROLES }
   };
   var NAMES = {
     client: 'Клиент', create: 'Приёмка', inspect: 'Осмотр', agree: 'Согласование', util: 'Утиль — решение клиента',
     start: 'Начат ремонт', hidden: 'Скрытое повреждение', done: 'Ремонт закончен', check: 'Проверка',
-    pay: 'Оплата', issue: 'Выдача', reassign: 'Передана другому менеджеру', comment: 'Комментарий'
+    pay: 'Оплата', issue: 'Выдача / отгрузка', reassign: 'Передана другому менеджеру', edit: 'Исправление карточки',
+    comment: 'Комментарий'
   };
+  var HOW = ['самовывоз', 'ТК'];
+  function canShip(c) { return c.outcome !== 'утиль — оставляет'; }  // шина остаётся у нас — отгружать нечего
+  function show(v) { return v === true ? 'да' : v === false ? 'нет' : (v === '' || v == null ? '—' : String(v)); }
+  function worksText(ws) { return (ws || []).map(function (w) { return w.name + (w.qty > 1 ? ' ×' + w.qty : ''); }).join(', ') || '—'; }
 
   function setStatus(c, st, a, who) {
     c.status = st; c.since = a.t; c.statusBy = who.name;
@@ -95,7 +108,7 @@ var L = (function () {
       var cl = state.clients[p.client];
       if (!cl) return 'Клиент не найден';
       var c = {
-        uid: a.uid, num: '', kind: 'клиентская', client: cl.id, mgr: cl.mgr || (has(who, 'Менеджер') ? who.id : ''),
+        uid: a.uid, num: '', batch: str(p.batch, 60), batchNum: '', kind: 'клиентская', client: cl.id, mgr: cl.mgr || (has(who, 'Менеджер') ? who.id : ''),
         size: str(p.size, 80), group: str(p.group, 200), tire: str(p.tire, 200), serial: str(p.serial, 80),
         disk: !!p.disk, wait: !!p.wait, approx: str(p.approx, 40), note: str(p.note, 1000),
         works: [], toPay: null, pay: 'не оплачено', method: '', outcome: '', again: false,
@@ -103,7 +116,7 @@ var L = (function () {
       };
       state.cards[a.uid] = c;
       setStatus(c, S.NEW, a, who);
-      log(c, a, who, 'Приёмка' + (c.disk ? ', на диске' : '') + (c.wait ? ', машина ждёт' : '') + (c.approx ? ', примерно ' + c.approx : ''));
+      log(c, a, who, 'Приёмка' + (c.batch ? ' в партии' + (num(p.of) > 1 ? ' из ' + num(p.of) + ' шин' : '') : '') + (c.disk ? ', на диске' : '') + (c.wait ? ', машина ждёт' : '') + (c.approx ? ', примерно ' + c.approx : ''));
       return '';
     }
 
@@ -112,7 +125,12 @@ var L = (function () {
     if (rule.from && rule.from.indexOf(card.status) < 0) {
       return 'Уже «' + card.status + '»' + (card.statusBy ? ' — сделал(а) ' + card.statusBy : '');
     }
-    if (isFinal(card) && a.type !== 'comment') return 'Шина уже закрыта: «' + card.status + '»';
+    if (isFinal(card)) {
+      // Закрытую шину: комментарий — всем; оплата — если отгрузили без оплаты; исправление — только руководитель.
+      if (a.type === 'edit' && !has(who, 'Руководитель')) return 'Закрытую шину исправляет только руководитель';
+      if (a.type === 'pay' && !card.unpaid) return 'Шина уже закрыта: «' + card.status + '»';
+      if (['comment', 'edit', 'pay'].indexOf(a.type) < 0) return 'Шина уже закрыта: «' + card.status + '»';
+    }
     var ppl = card.people = card.people || {};
 
     switch (a.type) {
@@ -191,13 +209,55 @@ var L = (function () {
         card.method = METHODS.indexOf(p.method) >= 0 ? p.method : '';
         ppl.paid = who.name;
         log(card, a, who, 'Оплата: ' + p.pay + (card.method ? ' (' + card.method + ')' : '') + ', сумма ' + toPay(card) + ' ₽');
+        if (card.unpaid && paidOk(card)) { card.unpaid = false; log(card, a, who, 'Долг за отгруженную шину закрыт'); }
         afterPayCheck(card, a, who);
         return '';
       case 'issue':
-        if (!paidOk(card)) return 'Выдача только при «оплачено» или «без оплаты»';
+        if (!canShip(card)) return 'Шина остаётся в утиль — отгружать нечего';
+        var how = HOW.indexOf(p.how) >= 0 ? p.how : 'самовывоз';
+        var tk = str(p.tk, 200);
+        if (how === 'ТК' && !tk) return 'Впишите транспортную компанию';
+        card.ship = how === 'ТК' ? 'ТК: ' + tk : 'самовывоз';
+        card.unpaid = !paidOk(card);
         ppl.issued = who.name;
-        setStatus(card, S.DONE, a, who);
-        log(card, a, who, 'Выдана клиенту');
+        setStatus(card, how === 'ТК' ? S.SENT : S.DONE, a, who);
+        log(card, a, who, (how === 'ТК' ? 'Отправлена в ТК: ' + tk : 'Выдана клиенту (самовывоз)') +
+          (card.unpaid ? ' — БЕЗ ОПЛАТЫ, долг ' + toPay(card) + ' ₽ (' + card.pay + ')' : '') +
+          (str(p.note) ? ' — ' + str(p.note) : ''));
+        return '';
+      case 'edit':
+        var ch = [];
+        Object.keys(EDIT_FIELDS).forEach(function (f) {
+          if (!(f in p)) return;
+          var nv = (f === 'disk' || f === 'wait') ? !!p[f] : str(p[f], f === 'note' ? 1000 : f === 'approx' ? 40 : 200);
+          if (nv === card[f] || (nv === '' && card[f] == null)) return;
+          ch.push(EDIT_FIELDS[f] + ': ' + show(card[f]) + ' → ' + show(nv));
+          card[f] = nv;
+        });
+        if ('client' in p && p.client !== card.client) {
+          var ncl = state.clients[p.client];
+          if (!ncl) return 'Клиент не найден';
+          ch.push('Клиент: ' + ((state.clients[card.client] || {}).name || '—') + ' → ' + ncl.name);
+          card.client = ncl.id;
+          if (ncl.mgr && ncl.mgr !== card.mgr) {
+            ch.push('Менеджер: ' + ((state.people[card.mgr] || {}).name || '—') + ' → ' + ((state.people[ncl.mgr] || {}).name || '—'));
+            card.mgr = ncl.mgr;
+          }
+        }
+        if ('works' in p) {
+          var nw = cleanWorks(p.works);
+          if (JSON.stringify(nw) !== JSON.stringify(cleanWorks(card.works))) {
+            ch.push('Работы: ' + worksText(card.works) + ' (' + sumWorks(card.works) + ' ₽) → ' + worksText(nw) + ' (' + sumWorks(nw) + ' ₽)');
+            card.works = nw;
+          }
+        }
+        if ('toPay' in p && card.toPay != null && num(p.toPay) !== num(card.toPay)) {
+          var tp = Math.max(0, num(p.toPay));
+          ch.push('К оплате: ' + num(card.toPay) + ' → ' + tp + ' ₽');
+          card.toPay = tp;
+        }
+        if (!ch.length) return 'Ничего не изменилось';
+        log(card, a, who, '✏ Исправлено: ' + ch.join('; ') + (str(p.why) ? ' — ' + str(p.why) : ''));
         return '';
       case 'reassign':
         if (!state.people[p.mgr]) return 'Менеджер не найден';
@@ -219,9 +279,13 @@ var L = (function () {
       var r = RULES[t];
       if (t === 'client' || t === 'create' || t === 'comment') return;
       if (!anyRole(p, r.roles)) return;
-      if (isFinal(c)) return;
+      if (isFinal(c)) {
+        if (t === 'pay' && c.unpaid) out.push(t);
+        if (t === 'edit' && has(p, 'Руководитель')) out.push(t);
+        return;
+      }
       if (r.from && r.from.indexOf(c.status) < 0) return;
-      if (t === 'issue' && !paidOk(c)) return;
+      if (t === 'issue' && !canShip(c)) return;
       out.push(t);
     });
     return out;
@@ -267,6 +331,7 @@ var L = (function () {
   }
 
   return { S: S, FINAL: FINAL, ROLES: ROLES, PAY: PAY, METHODS: METHODS, RULES: RULES, NAMES: NAMES,
+    EDITORS: EDITORS, EDIT_FIELDS: EDIT_FIELDS, HOW: HOW, canShip: canShip,
     has: has, anyRole: anyRole, num: num, sumWorks: sumWorks, montSum: montSum, toPay: toPay, paidOk: paidOk,
     isFinal: isFinal, apply: apply, actionsFor: actionsFor, parsePrice: parsePrice, guessGroup: guessGroup };
 })();
