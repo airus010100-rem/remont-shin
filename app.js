@@ -1,6 +1,6 @@
 // Учёт ремонта шин — телефон (версия 1.1, 03.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
-const APP_VERSION = '1.1';
+const APP_VERSION = '1.1.1';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -888,17 +888,36 @@ const APP_VERSION = '1.1';
   }
 
   // ---------- заказ-наряд PDF (собирает сервер, нужен интернет) ----------
+  // Телефон разрешает «Поделиться» только сразу после нажатия, а сервер собирает PDF несколько секунд —
+  // поэтому готовый заказ-наряд открывается отдельным экраном, где человек нажимает «Отправить» сам.
+  let orderBusy = false;
   async function makeOrder(list) {
-    if (queue.some(a => list.some(c => c.uid === a.uid)) || list.some(c => !c.num)) await sync();
-    if (queue.some(a => list.some(c => c.uid === a.uid)) || list.some(c => !(st.cards[c.uid] || {}).num)) {
-      return alert('Сначала изменения должны дойти до сервера — нужен интернет. Попробуйте ещё раз, когда вверху будет «Всё отправлено».');
-    }
-    toast('Собираю заказ-наряд…');
-    let r;
-    try { r = await api('order', { uids: list.map(c => c.uid) }); } catch (e) { return alert('Не получилось: ' + e.message); }
-    const text = 'Заказ-наряд: ' + r.url;
-    if (navigator.share) { try { await navigator.share({ title: r.name, text: text, url: r.url }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
-    window.open(r.url, '_blank');
+    if (orderBusy) return toast('Заказ-наряд уже собирается, подождите…');
+    orderBusy = true;
+    try {
+      if (queue.some(a => list.some(c => c.uid === a.uid)) || list.some(c => !c.num)) await sync();
+      if (queue.some(a => list.some(c => c.uid === a.uid)) || list.some(c => !(st.cards[c.uid] || {}).num)) {
+        return alert('Сначала изменения должны дойти до сервера — нужен интернет. Попробуйте ещё раз, когда вверху будет «Всё отправлено».');
+      }
+      const t = $('toast'); t.textContent = '⏳ Собираю заказ-наряд… (10–20 секунд)'; t.hidden = false; clearTimeout(toast.k);
+      let r;
+      try { r = await api('order', { uids: list.map(c => c.uid) }); } catch (e) { t.hidden = true; return alert('Не получилось: ' + e.message); }
+      t.hidden = true;
+      orderReady(r, list);
+    } finally { orderBusy = false; }
+  }
+  function orderReady(r, list) {
+    openForm('Заказ-наряд готов', f => {
+      const cl = st.clients[list[0].client] || {};
+      const msg = 'Заказ-наряд ' + r.name.replace(/\.pdf$/, '') + ': ' + r.url;
+      f.innerHTML = '<div class="card"><b>' + esc(r.name) + '</b><br>' + esc(cl.name || '') + ' · ' + shin(r.count) + ' · ' + rub(r.total) + '</div>' +
+        (navigator.share ? '<button class="btn big ok" id="osh">📤 Отправить клиенту</button>' : '') +
+        '<a class="btn big" href="' + esc(r.url) + '" target="_blank" rel="noopener">📄 Открыть PDF</a>' +
+        '<button class="btn big" id="ocp">📋 Скопировать ссылку</button>' +
+        '<div class="hint">Файл лежит на Google Диске в папке «Ремонт шин / Заказ-наряды», открыть может любой, у кого есть ссылка.</div>';
+      if ($('osh')) $('osh').onclick = async () => { try { await navigator.share({ title: r.name, text: msg }); } catch (e) { if (!e || e.name !== 'AbortError') alert('Не получилось отправить: ' + (e && e.message)); } };
+      $('ocp').onclick = async () => { try { await navigator.clipboard.writeText(msg); toast('Ссылка скопирована'); } catch (e) { prompt('Скопируйте ссылку:', r.url); } };
+    });
   }
 
   // ---------- выдача / отгрузка (мастер, менеджер, кладовщик, руководитель) ----------
