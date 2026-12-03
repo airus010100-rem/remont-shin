@@ -1,4 +1,6 @@
-// Учёт ремонта шин — телефон (версия 1.0, 20.11.2026). Этап 1: клиентские шины.
+// Учёт ремонта шин — телефон (версия 1.1, 03.12.2026). Этап 1: клиентские шины.
+// 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
+const APP_VERSION = '1.1';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -86,15 +88,25 @@
     await kvSet('snap', snap); await kvSet('queue', queue); await kvSet('rejects', rejects); await kvSet('lastSync', lastSync);
   }
 
-  function act(type, uid, p) {
+  // quiet — не показывать окно ошибки, вернуть её текст (для действий над партией).
+  function act(type, uid, p, quiet) {
     const a = { aid: uuid(), t: Date.now(), by: snap.me, type: type, uid: uid || '', p: p || {} };
     let err;
     try { err = L.apply(st, a); } catch (e) { err = e.message; }
-    if (err) { alert('Не получилось: ' + err); return false; }
+    if (err) { if (quiet) return err; alert('Не получилось: ' + err); return false; }
     queue.push(a);
     kvSet('queue', queue);
-    return true;
+    return quiet ? '' : true;
   }
+  // Одно действие для нескольких шин. Возвращает true, если хоть одно прошло; про непрошедшие — одно окно.
+  function actMany(type, list, pFn) {
+    const bad = [];
+    let okN = 0;
+    list.forEach(c => { const e = act(type, c.uid, pFn(c), true); if (e) bad.push((c.num || c.size) + ': ' + e); else okN++; });
+    if (bad.length) alert('Сделано: ' + okN + ' из ' + list.length + '.\nНе получилось:\n' + bad.join('\n'));
+    return okN > 0;
+  }
+  const shin = n => n + ' ' + (n % 10 === 1 && n % 100 !== 11 ? 'шина' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 'шины' : 'шин');
 
   // ---------- отправка на сервер ----------
   async function sync() {
@@ -204,6 +216,7 @@
     }
     if (!me()) { m.innerHTML = '<div class="empty"><p class="bad">Вас нет в списке людей. Обратитесь к администратору.</p></div>'; return; }
     if (top.v === 'card') return cardView(m, top.uid);
+    if (top.v === 'batch') return batchView(m, top.b);
     home(m);
   }
 
@@ -212,6 +225,7 @@
     const t = [];
     if (L.has(p, 'Мастер')) t.push(['ceh', 'Цех']);
     if (L.has(p, 'Менеджер')) { t.push(['dela', 'Мои дела']); t.push(['my', 'Мои шины']); }
+    if (L.has(p, 'Кладовщик')) t.push(['sklad', 'Отгрузка']);
     if (L.has(p, 'Руководитель')) t.push(['all', 'Все шины']);
     if (L.has(p, 'Администратор')) t.push(['people', 'Люди']);
     if (!t.length) t.push(['none', 'Дела']);
@@ -219,6 +233,8 @@
   }
   const canAccept = p => L.anyRole(p, ['Мастер', 'Менеджер', 'Руководитель']);
   const cards = () => Object.keys(st.cards).map(k => st.cards[k]);
+  const canOrder = p => L.anyRole(p, ['Менеджер', 'Руководитель']);
+  const byNum = (a, b) => (Number(String(a.num).replace(/\D/g, '')) || 1e9) - (Number(String(b.num).replace(/\D/g, '')) || 1e9) || (a.created - b.created);
   const sortQ = (a, b) => (Number(!!b.wait) - Number(!!a.wait)) || ((a.since || 0) - (b.since || 0));
   const STATUSES = Object.keys(S).map(k => S[k]);
   const stCls = s => 'st st' + STATUSES.indexOf(s);
@@ -227,10 +243,12 @@
     const cl = st.clients[c.client] || {};
     const pn = queue.filter(a => a.uid === c.uid).length + pend.filter(x => x.uid === c.uid).length;
     return '<div class="row" data-uid="' + esc(c.uid) + '">' +
-      '<div class="r1"><b>' + esc(c.num || 'новая') + '</b> ' + esc(c.size) + ' <span class="cl">' + esc(cl.name || '') + '</span></div>' +
+      '<div class="r1"><b>' + esc(c.num || 'новая') + '</b> ' + esc(c.size) + ' <span class="cl">' + esc(cl.name || '') + '</span>' +
+      (c.batch ? ' <small class="bt">' + esc(c.batchNum || 'партия') + '</small>' : '') + '</div>' +
       '<div class="r2"><span class="' + stCls(c.status) + '">' + esc(c.status) + '</span> · ' + age(c.since) +
       (c.wait && !L.isFinal(c) ? ' · <span class="warn">🚗 машина ждёт</span>' : '') +
       (c.again && c.status === S.AGREE ? ' · <span class="warn">повторно</span>' : '') +
+      (c.unpaid ? ' · <span class="warn">не оплачена</span>' : '') +
       (pn ? ' · <span class="pend">⏳ не отправлено</span>' : '') + '</div></div>';
   }
   function section(title, list, hint) {
@@ -261,9 +279,17 @@
       const nomgr = all.filter(c => !c.mgr && !L.isFinal(c)).sort(sortQ);
       body = section('Согласовать с клиентом', q(S.AGREE), 'Позвоните клиенту: цена ремонта') +
         section('Утиль — сообщить клиенту', q(S.UTIL), 'Забирает или оставляет (платит за утиль)') +
-        section('Готова — сообщить клиенту и отметить оплату', q(S.PAY)) +
+        section('Готова — сообщить клиенту и отметить оплату', q(S.PAY), 'Можно отгрузить и без оплаты — кнопка в карточке') +
+        section('К выдаче — отгрузить клиенту', q(S.ISSUE), 'Самовывоз или отправка в ТК') +
+        section('Отгружены без оплаты — ждём деньги', mine.filter(c => c.unpaid).sort((a, b) => a.since - b.since)) +
         section('Без менеджера', nomgr, 'У клиента не выбран менеджер — руководитель может передать');
       if (!body) body = '<div class="empty">Дел нет 👍</div>';
+    } else if (tab === 'sklad') {
+      const q = s => all.filter(c => c.status === s && L.canShip(c)).sort(sortQ);
+      body = section('К выдаче — оплачено или без оплаты', q(S.ISSUE)) +
+        section('Готовы, но не оплачены', q(S.PAY), 'Отгрузка без оплаты — только если менеджер разрешил') +
+        section('Отгружены без оплаты', all.filter(c => c.unpaid).sort((a, b) => a.since - b.since));
+      if (!body) body = '<div class="empty">Отгружать нечего 👍</div>';
     } else if (tab === 'my') {
       const mine = all.filter(c => c.mgr === p.id);
       const open = mine.filter(c => !L.isFinal(c)).sort((a, b) => (a.since || 0) - (b.since || 0));
@@ -277,7 +303,7 @@
     } else {
       body = '<div class="empty">Для ваших ролей (' + esc(p.roles.join(', ')) + ') дела появятся на следующих этапах.</div>';
     }
-    m.innerHTML = h + body;
+    m.innerHTML = h + body + '<div class="muted small ver">Версия ' + APP_VERSION + '</div>';
     if (tab === 'people') peopleView();
     if (tab === 'all') bindAllFilters();
   }
@@ -291,7 +317,7 @@
     if (flt.mgr) list = list.filter(c => (c.mgr || '-') === flt.mgr);
     if (flt.q) {
       const q = flt.q.toLowerCase();
-      list = list.filter(c => ((c.num || '') + ' ' + c.size + ' ' + c.tire + ' ' + ((st.clients[c.client] || {}).name || '')).toLowerCase().indexOf(q) >= 0);
+      list = list.filter(c => ((c.num || '') + ' ' + c.size + ' ' + c.tire + ' ' + (c.serial || '') + ' ' + ((st.clients[c.client] || {}).name || '')).toLowerCase().indexOf(q) >= 0);
     }
     list.sort((a, b) => (a.since || 0) - (b.since || 0));
     return '<div class="flt">' +
@@ -376,7 +402,7 @@
   const ACT_LABEL = {
     inspect: '🔍 Осмотр', agree: '📞 Согласование с клиентом', util: '📞 Утиль — решение клиента', start: '🔧 Начать ремонт',
     hidden: '⚠ Скрытое повреждение', done: '✅ Ремонт закончен', check: '🔎 Проверка', pay: '💳 Отметить оплату',
-    issue: '📦 Выдать клиенту', reassign: '👤 Передать другому менеджеру'
+    issue: '📦 Выдать / отгрузить', reassign: '👤 Передать другому менеджеру', edit: '✏ Исправить данные'
   };
   const thumb = id => 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(id) + '&sz=w400';
   function photosOf(c, kind) {
@@ -422,9 +448,22 @@
       (c.note ? '<dt>Заметка</dt><dd class="notr">' + esc(c.note) + '</dd>' : '') +
       '<dt>К оплате</dt><dd><b>' + rub(L.toPay(c)) + '</b> · ' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + '</dd>' +
       (c.outcome ? '<dt>Итог</dt><dd>' + esc(c.outcome) + '</dd>' : '') +
-      '</dl>' + worksTable(c) + photoStrip(c, 'до') + photoStrip(c, 'после') + '</div>';
-    if (acts.length) h += '<div class="acts">' + acts.map(t => '<button class="btn big" data-act="' + t + '">' + ACT_LABEL[t] + '</button>').join('') + '</div>';
+      (c.ship ? '<dt>Отгрузка</dt><dd>' + esc(c.ship) + (pp.issued ? ' · ' + esc(pp.issued) : '') + '</dd>' : '') +
+      '</dl>' + (c.unpaid ? '<div class="warn">⚠ Отгружена без оплаты — долг ' + rub(L.toPay(c)) + '</div>' : '') +
+      worksTable(c) + photoStrip(c, 'до') + photoStrip(c, 'после') + '</div>';
+    const main = acts.filter(t => t !== 'edit');
+    if (main.length) h += '<div class="acts">' + main.map(t => '<button class="btn big" data-act="' + t + '">' + ACT_LABEL[t] + '</button>').join('') + '</div>';
     else if (!L.isFinal(c)) h += '<div class="hint">Сейчас шаг за другим человеком.</div>';
+    const small = [];
+    if (acts.indexOf('edit') >= 0) small.push('<button class="btn" data-act="edit">' + ACT_LABEL.edit + '</button>');
+    if (canOrder(p)) small.push('<button class="btn" data-order="' + esc(c.uid) + '">📄 Заказ-наряд PDF</button>');
+    if (small.length) h += '<div class="acts">' + small.join('') + '</div>';
+    if (c.batch) {
+      const sib = cards().filter(x => x.batch === c.batch).sort(byNum);
+      h += '<div class="card"><div class="lbl">Партия ' + esc(c.batchNum || '(номер после отправки)') + ' · ' + shin(sib.length) + '</div>' +
+        sib.filter(x => x.uid !== c.uid).map(rowHtml).join('') +
+        '<button class="btn" data-batch="' + esc(c.batch) + '">📦 Вся партия: согласование, оплата, отгрузка</button></div>';
+    }
     h += '<div class="card"><div class="lbl">История</div><ul class="hist notr">' + (c.hist || []).slice().reverse().map(x =>
       '<li><span>' + dt(x.t) + '</span> <b>' + esc(x.by) + '</b>: ' + esc(x.what) + '</li>').join('') + '</ul>' +
       '<div class="cm"><input id="cmt" placeholder="Комментарий"><button class="btn" data-cmt>Добавить</button></div>' +
@@ -575,25 +614,62 @@
       const p = me();
       const P = snap.price || { groups: [] };
       const mgrs = Object.keys(st.people).map(k => st.people[k]).filter(x => x.active !== false && L.has(x, 'Менеджер'));
-      let client = null, groupTouched = false;
-      const photos = [];
+      let client = null;
       f.innerHTML =
         '<div class="lbl">Клиент</div><div id="csel"></div>' +
         '<div id="cfind"><input id="cq" placeholder="Название или телефон клиента" autocomplete="off"><div id="cres"></div>' +
         '<button class="btn" id="cnew">＋ Новый клиент</button></div>' +
         '<div id="cnewbox" hidden class="card"><label>Название / имя<input id="cn"></label><label>Телефон<input id="cp" type="tel"></label>' +
         '<label>Менеджер клиента<select id="cm"><option value="">— выберите —</option>' + mgrs.map(x => '<option value="' + esc(x.id) + '"' + (x.id === p.id ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') + '</select></label></div>' +
-        '<label>Размер<input id="sz" list="dlsz" placeholder="например 315/80R22.5" autocomplete="off"></label>' + dl('dlsz', SPR.size) +
-        '<label>Группа прайса<select id="gr"><option value="">— выберите —</option>' + P.groups.map(g => '<option value="' + esc(g) + '">' + esc(g) + '</option>').join('') + '</select></label>' +
-        '<label>Шина: бренд, модель<input id="tr" list="dlbr" autocomplete="off"></label>' + dl('dlbr', SPR.brand) +
-        '<label>Серийный номер (если есть)<input id="sn"></label>' +
-        '<label class="chk"><input type="checkbox" id="dk"> На диске</label>' +
         '<label class="chk"><input type="checkbox" id="wt"> Машина ждёт (клиент на месте)</label>' +
-        '<label>Примерная цена, если называли клиенту<input id="ap" inputmode="numeric"></label>' +
-        '<label>Заметка<textarea id="nt" rows="2"></textarea></label>' +
-        '<div class="lbl">Фото «до» (1–5, обязательно)</div><div id="phs"></div>' +
+        dl('dlsz', SPR.size) + dl('dlbr', SPR.brand) +
+        '<div id="tires"></div>' +
+        '<div class="hint">Клиент привёз несколько шин — добавьте их сюда же: будет одна партия, у каждой шины своя карточка.</div>' +
+        '<div class="pbtns"><button class="btn" id="addsame">＋ Ещё такая же шина</button><button class="btn" id="addnew">＋ Другая шина</button></div>' +
         '<button class="btn big" id="save">Принять шину</button>';
-      photoPicker($('phs'), photos, 0, 5);
+      // Каждая шина — свой блок: размер, группа, марка, серийный №, фото.
+      const tires = [];
+      const gOpts = '<option value="">— выберите —</option>' + P.groups.map(g => '<option value="' + esc(g) + '">' + esc(g) + '</option>').join('');
+      function renum() {
+        tires.forEach((t, i) => {
+          t.q('.tno').textContent = tires.length > 1 ? 'Шина ' + (i + 1) + ' из ' + tires.length : 'Шина';
+          t.q('.tdel').hidden = tires.length < 2;
+        });
+        $('save').textContent = tires.length > 1 ? 'Принять ' + shin(tires.length) + ' (партия)' : 'Принять шину';
+      }
+      function addTire(from) {
+        const box = document.createElement('div');
+        box.className = 'card tire';
+        box.innerHTML = '<div class="thead"><b class="tno"></b><button class="link tdel">убрать</button></div>' +
+          '<label>Размер<input class="sz" list="dlsz" placeholder="например 315/80R22.5" autocomplete="off"></label>' +
+          '<label>Группа прайса<select class="gr">' + gOpts + '</select></label>' +
+          '<label>Шина: бренд, модель<input class="tr" list="dlbr" autocomplete="off"></label>' +
+          '<label>Серийный номер (если есть)<input class="sn"></label>' +
+          '<label class="chk"><input type="checkbox" class="dk"> На диске</label>' +
+          '<label>Примерная цена, если называли клиенту<input class="ap" inputmode="numeric"></label>' +
+          '<label>Заметка<textarea class="nt" rows="2"></textarea></label>' +
+          '<div class="lbl">Фото «до» (1–5, обязательно)</div><div class="phs"></div>';
+        $('tires').appendChild(box);
+        const t = { box: box, photos: [], touched: false, q: s => box.querySelector(s) };
+        if (from) {
+          ['.sz', '.gr', '.tr', '.ap'].forEach(s => { t.q(s).value = from.q(s).value; });
+          t.q('.dk').checked = from.q('.dk').checked;
+          t.touched = from.touched;
+        }
+        t.q('.sz').oninput = () => { if (!t.touched) t.q('.gr').value = L.guessGroup(t.q('.sz').value, P.groups); };
+        t.q('.gr').onchange = () => { t.touched = true; };
+        t.q('.tdel').onclick = e => {
+          e.preventDefault();
+          if ((t.photos.length || t.q('.sz').value) && !confirm('Убрать эту шину из приёмки?')) return;
+          box.remove(); tires.splice(tires.indexOf(t), 1); renum();
+        };
+        photoPicker(t.q('.phs'), t.photos, 0, 5);
+        tires.push(t); renum();
+        return t;
+      }
+      addTire();
+      $('addsame').onclick = () => { const t = addTire(tires[tires.length - 1]); t.q('.sn').focus(); t.box.scrollIntoView({ block: 'start' }); };
+      $('addnew').onclick = () => { const t = addTire(); t.q('.sz').focus(); t.box.scrollIntoView({ block: 'start' }); };
       const allClients = () => Object.keys(st.clients).map(k => st.clients[k]);
       function showSel() {
         $('csel').innerHTML = client ? '<div class="card sel"><b>' + esc(client.name) + '</b> ' + esc(client.phone || '') + '<br><small>Менеджер: ' +
@@ -608,8 +684,6 @@
       };
       $('cres').onclick = e => { const b = e.target.closest('[data-cid]'); if (b) { client = st.clients[b.dataset.cid]; showSel(); } };
       $('cnew').onclick = () => { $('cnewbox').hidden = false; $('cn').value = $('cq').value; $('cn').focus(); };
-      $('sz').oninput = () => { if (!groupTouched) { const g = L.guessGroup($('sz').value, P.groups); $('gr').value = g; } };
-      $('gr').onchange = () => { groupTouched = true; };
       $('save').onclick = async () => {
         let newClient = null;
         if (!client) {
@@ -619,21 +693,31 @@
           if (!$('cm').value) return alert('Выберите менеджера клиента');
           newClient = { id: 'c-' + uuid(), name: name, phone: $('cp').value.trim(), mgr: $('cm').value };
         }
-        if (!$('sz').value.trim()) return alert('Впишите размер');
-        if (!$('gr').value) return alert('Выберите группу прайса');
-        if (!photos.length) return alert('Нужно хотя бы одно фото «до»');
+        for (let i = 0; i < tires.length; i++) {
+          const t = tires[i], no = tires.length > 1 ? 'Шина ' + (i + 1) + ': ' : '';
+          const why = !t.q('.sz').value.trim() ? 'впишите размер' : !t.q('.gr').value ? 'выберите группу прайса' : !t.photos.length ? 'нужно хотя бы одно фото «до»' : '';
+          if (why) { t.box.scrollIntoView({ block: 'start' }); return alert(no + why); }
+        }
         if (newClient && !act('client', '', newClient)) return;
-        const uid = 'k-' + uuid();
-        const ok = act('create', uid, {
-          client: newClient ? newClient.id : client.id, size: $('sz').value.trim(), group: $('gr').value, tire: $('tr').value.trim(),
-          serial: $('sn').value.trim(), disk: $('dk').checked, wait: $('wt').checked, approx: $('ap').value.trim(), note: $('nt').value.trim()
-        });
-        if (!ok) return;
-        await savePhotos(uid, 'до', photos);
+        const n = tires.length;
+        const batch = n > 1 ? 'b-' + uuid() : '';
+        const uids = [];
+        for (const t of tires) {
+          const uid = 'k-' + uuid();
+          const ok = act('create', uid, {
+            client: newClient ? newClient.id : client.id, size: t.q('.sz').value.trim(), group: t.q('.gr').value, tire: t.q('.tr').value.trim(),
+            serial: t.q('.sn').value.trim(), disk: t.q('.dk').checked, wait: $('wt').checked, approx: t.q('.ap').value.trim(),
+            note: t.q('.nt').value.trim(), batch: batch, of: n
+          });
+          if (!ok) break;
+          uids.push(uid);
+          await savePhotos(uid, 'до', t.photos);
+        }
         await saveAll();
-        toast('Шина принята');
+        if (!uids.length) return;
+        toast(n > 1 ? 'Принято ' + shin(uids.length) + ' — партия' : 'Шина принята');
         history.back();
-        setTimeout(() => go('card', { uid: uid }), 50);
+        setTimeout(() => batch ? go('batch', { b: batch }) : go('card', { uid: uids[0] }), 50);
         sync();
       };
       showSel();
@@ -732,15 +816,23 @@
       $('badok').onclick = () => submitForm('check', c.uid, { ok: false, note: $('nt').value.trim() });
     });
   }
-  function formPay(c) {
-    openForm('Оплата · ' + (c.num || ''), f => {
-      f.innerHTML = clientLine(c) + '<div class="card">К оплате: <b>' + rub(L.toPay(c)) + '</b></div><div class="lbl">Отметка</div>' +
-        L.PAY.map(x => '<label class="chk"><input type="radio" name="pay" value="' + esc(x) + '"' + (c.pay === x ? ' checked' : '') + '> ' + esc(x) + '</label>').join('') +
+  function formPay(cs) {
+    if (!Array.isArray(cs)) cs = [cs];
+    const c = cs[0], many = cs.length > 1;
+    const pay0 = many ? 'оплачено' : c.pay, mt0 = many ? '' : c.method;
+    openForm('Оплата · ' + (many ? shin(cs.length) : (c.num || '')), f => {
+      f.innerHTML = clientLine(c) + '<div class="card">К оплате: <b>' + rub(cs.reduce((s, x) => s + L.toPay(x), 0)) + '</b>' +
+        (many ? '<br><small>' + cs.map(x => esc(x.num || x.size) + ' — ' + rub(L.toPay(x))).join(', ') + '</small>' : '') + '</div><div class="lbl">Отметка</div>' +
+        L.PAY.map(x => '<label class="chk"><input type="radio" name="pay" value="' + esc(x) + '"' + (pay0 === x ? ' checked' : '') + '> ' + esc(x) + '</label>').join('') +
         '<div class="lbl">Способ (если оплачено)</div>' +
-        '<label class="chk"><input type="radio" name="mt" value=""' + (!c.method ? ' checked' : '') + '> не указан</label>' +
-        L.METHODS.map(x => '<label class="chk"><input type="radio" name="mt" value="' + esc(x) + '"' + (c.method === x ? ' checked' : '') + '> ' + esc(x) + '</label>').join('') +
+        '<label class="chk"><input type="radio" name="mt" value=""' + (!mt0 ? ' checked' : '') + '> не указан</label>' +
+        L.METHODS.map(x => '<label class="chk"><input type="radio" name="mt" value="' + esc(x) + '"' + (mt0 === x ? ' checked' : '') + '> ' + esc(x) + '</label>').join('') +
         '<button class="btn big" id="save">Сохранить</button>';
-      $('save').onclick = () => submitForm('pay', c.uid, { pay: f.querySelector('input[name=pay]:checked').value, method: f.querySelector('input[name=mt]:checked').value });
+      $('save').onclick = () => {
+        const p = { pay: f.querySelector('input[name=pay]:checked').value, method: f.querySelector('input[name=mt]:checked').value };
+        if (!many) return submitForm('pay', c.uid, p);
+        if (actMany('pay', cs, () => p)) { saveAll(); back(); sync(); toast('Оплата отмечена'); }
+      };
     });
   }
   function formReassign(c) {
@@ -751,11 +843,175 @@
       $('save').onclick = () => submitForm('reassign', c.uid, { mgr: $('mg').value });
     });
   }
+  // ---------- партия: все шины одной приёмки ----------
+  const bsel = {};  // какие шины партии отмечены (по умолчанию — все)
+  function batchView(m, b) {
+    const list = cards().filter(c => c.batch === b).sort(byNum);
+    let h = '<div class="top"><button class="back" data-back>‹ Назад</button><h2>Партия ' + esc((list[0] || {}).batchNum || '') + '</h2></div>';
+    if (!list.length) { m.innerHTML = h + '<div class="empty">Партия не найдена</div>'; return; }
+    const p = me();
+    const sel = bsel[b] = bsel[b] || new Set(list.map(c => c.uid));
+    const chosen = list.filter(c => sel.has(c.uid));
+    const can = t => chosen.filter(c => L.actionsFor(p, c).indexOf(t) >= 0);
+    const sum = arr => arr.reduce((s, c) => s + L.toPay(c), 0);
+    const cnt = {};
+    list.forEach(c => { cnt[c.status] = (cnt[c.status] || 0) + 1; });
+    h += clientLine(list[0]) + '<div class="hint">' + shin(list.length) + ': ' + Object.keys(cnt).map(s => s + ' — ' + cnt[s]).join(', ') + '</div>' +
+      '<div class="hint">Снимите галочку с шины, если действие её не касается. Отмечено: ' + chosen.length + ' · сумма ' + rub(sum(chosen)) + '</div>' +
+      '<label class="chk"><input type="checkbox" data-ball' + (chosen.length === list.length ? ' checked' : '') + '> выбрать все</label>' +
+      list.map(c => '<div class="brow"><input type="checkbox" data-bsel="' + esc(c.uid) + '"' + (sel.has(c.uid) ? ' checked' : '') + '>' + rowHtml(c) +
+        '<div class="bsum">' + rub(L.toPay(c)) + '</div></div>').join('');
+    const btn = (t, label, arr, extra) => arr.length ? '<button class="btn big" data-bact="' + t + '">' + label + ' — ' + shin(arr.length) + (extra || '') + '</button>' : '';
+    const ag = can('agree'), pa = can('pay'), is = can('issue');
+    h += '<div class="acts">' +
+      btn('agree', '✅ Клиент согласен', ag, ' на ' + rub(sum(ag))) +
+      btn('pay', '💳 Отметить оплату', pa, ' на ' + rub(sum(pa))) +
+      btn('issue', '📦 Выдать / отгрузить', is) +
+      (canOrder(p) && chosen.length ? '<button class="btn" data-bact="order">📄 Заказ-наряд PDF — ' + shin(chosen.length) + '</button>' : '') +
+      '</div>';
+    if (ag.length) h += '<div class="hint">Отказ клиента от ремонта — в карточке конкретной шины.</div>';
+    m.innerHTML = h;
+    m.onchange = e => {
+      const x = e.target;
+      if (x.dataset.bsel) { if (x.checked) sel.add(x.dataset.bsel); else sel.delete(x.dataset.bsel); render(); }
+      else if (x.dataset.ball != null) { list.forEach(c => x.checked ? sel.add(c.uid) : sel.delete(c.uid)); render(); }
+    };
+    m.querySelectorAll('[data-bact]').forEach(bt => bt.onclick = () => {
+      const t = bt.dataset.bact;
+      if (t === 'agree') {
+        if (!confirm('Клиент согласен на ремонт ' + shin(ag.length) + ' на ' + rub(sum(ag)) + '?')) return;
+        if (actMany('agree', ag, () => ({ yes: true }))) { saveAll(); render(); sync(); toast('Согласовано'); }
+      } else if (t === 'pay') formPay(pa);
+      else if (t === 'issue') formIssue(is);
+      else if (t === 'order') makeOrder(chosen);
+    });
+  }
+
+  // ---------- заказ-наряд PDF (собирает сервер, нужен интернет) ----------
+  async function makeOrder(list) {
+    if (queue.some(a => list.some(c => c.uid === a.uid)) || list.some(c => !c.num)) await sync();
+    if (queue.some(a => list.some(c => c.uid === a.uid)) || list.some(c => !(st.cards[c.uid] || {}).num)) {
+      return alert('Сначала изменения должны дойти до сервера — нужен интернет. Попробуйте ещё раз, когда вверху будет «Всё отправлено».');
+    }
+    toast('Собираю заказ-наряд…');
+    let r;
+    try { r = await api('order', { uids: list.map(c => c.uid) }); } catch (e) { return alert('Не получилось: ' + e.message); }
+    const text = 'Заказ-наряд: ' + r.url;
+    if (navigator.share) { try { await navigator.share({ title: r.name, text: text, url: r.url }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
+    window.open(r.url, '_blank');
+  }
+
+  // ---------- выдача / отгрузка (мастер, менеджер, кладовщик, руководитель) ----------
+  function formIssue(cs) {
+    if (!Array.isArray(cs)) cs = [cs];
+    const c = cs[0];
+    openForm('Выдача / отгрузка · ' + (cs.length > 1 ? shin(cs.length) : (c.num || '')), f => {
+      const unpaid = cs.filter(x => !L.paidOk(x));
+      const paid = !unpaid.length;
+      f.innerHTML = clientLine(c) +
+        cs.map(x => '<div class="card"><b>' + esc(x.num || '') + '</b> ' + esc([x.size, x.tire].filter(Boolean).join(' · ')) + '<br>К оплате: <b>' + rub(L.toPay(x)) + '</b> · ' + esc(x.pay) + '</div>').join('') +
+        (paid ? '' : '<div class="warn">⚠ Не оплачено: ' + shin(unpaid.length) + ' на ' + rub(unpaid.reduce((s, x) => s + L.toPay(x), 0)) + '. Отгрузка без оплаты будет отмечена в карточке, долг останется за клиентом.</div>' +
+          '<label class="chk"><input type="checkbox" id="nopay"> Отгружаю без оплаты — согласовано с менеджером / руководителем</label>') +
+        (paid ? '' : '<div class="warn">⚠ Шина не оплачена. Отгрузка без оплаты будет отмечена в карточке, долг останется за клиентом.</div>' +
+          '<label class="chk"><input type="checkbox" id="nopay"> Отгружаю без оплаты — согласовано с менеджером / руководителем</label>') +
+        '<div class="lbl">Как отгружаем</div>' +
+        '<div class="seg"><label><input type="radio" name="how" value="самовывоз" checked> Самовывоз (клиент забрал)</label>' +
+        '<label><input type="radio" name="how" value="ТК"> Отправлена в ТК</label></div>' +
+        '<div id="tkbox" hidden><label>Транспортная компания, № накладной<input id="tk" placeholder="например: ПЭК, накладная 123456"></label></div>' +
+        '<label>Заметка (кто забрал, номер машины и т. п.)<input id="nt"></label>' +
+        '<button class="btn big ok" id="save">📦 Отгрузить</button>';
+      f.querySelectorAll('input[name=how]').forEach(r => r.onchange = () => { $('tkbox').hidden = f.querySelector('input[name=how]:checked').value !== 'ТК'; });
+      $('save').onclick = () => {
+        const how = f.querySelector('input[name=how]:checked').value;
+        if (!paid && !$('nopay').checked) return alert('Шина не оплачена. Отметьте галочку «Отгружаю без оплаты» или сначала отметьте оплату.');
+        if (how === 'ТК' && !$('tk').value.trim()) return alert('Впишите транспортную компанию');
+        const p = { how: how, tk: $('tk').value.trim(), note: $('nt').value.trim() };
+        if (cs.length === 1) return submitForm('issue', c.uid, p);
+        if (actMany('issue', cs, () => p)) { saveAll(); back(); sync(); toast('Отгружено'); }
+      };
+    });
+  }
+
+  // ---------- исправление данных карточки ----------
+  function formEdit(c) {
+    openForm('Исправить · ' + (c.num || c.size), f => {
+      const P = snap.price || { groups: [] };
+      const cl0 = st.clients[c.client] || {};
+      let client = cl0;
+      const showWorks = (c.works || []).length || c.status !== S.NEW;
+      const groups = P.groups.indexOf(c.group) >= 0 || !c.group ? P.groups : [c.group].concat(P.groups);
+      f.innerHTML = '<div class="hint">Исправьте то, что занесли с ошибкой. В истории шины запишется «было → стало» и кто исправил.</div>' +
+        (L.isFinal(c) ? '<div class="warn">Шина уже закрыта («' + esc(c.status) + '») — исправляет руководитель.</div>' : '') +
+        '<div class="lbl">Клиент</div><div id="csel"></div>' +
+        '<div id="cfind" hidden><input id="cq" placeholder="Название или телефон клиента" autocomplete="off"><div id="cres"></div></div>' +
+        '<details class="more"><summary>Ошибка в названии или телефоне клиента</summary><div class="card">' +
+        '<div class="hint">Исправится у этого клиента во всех его шинах.</div>' +
+        '<label>Название / имя<input id="cn" value="' + esc(cl0.name || '') + '"></label>' +
+        '<label>Телефон<input id="cp" type="tel" value="' + esc(cl0.phone || '') + '"></label></div></details>' +
+        '<label>Размер<input id="sz" list="dlsz" autocomplete="off" value="' + esc(c.size) + '"></label>' + dl('dlsz', SPR.size) +
+        '<label>Группа прайса<select id="gr"><option value="">— выберите —</option>' + groups.map(g => '<option value="' + esc(g) + '"' + (g === c.group ? ' selected' : '') + '>' + esc(g) + '</option>').join('') + '</select></label>' +
+        '<label>Шина: бренд, модель<input id="tr" list="dlbr" autocomplete="off" value="' + esc(c.tire) + '"></label>' + dl('dlbr', SPR.brand) +
+        '<label>Серийный номер<input id="sn" value="' + esc(c.serial) + '"></label>' +
+        '<label class="chk"><input type="checkbox" id="dk"' + (c.disk ? ' checked' : '') + '> На диске</label>' +
+        '<label class="chk"><input type="checkbox" id="wt"' + (c.wait ? ' checked' : '') + '> Машина ждёт</label>' +
+        '<label>Примерная цена<input id="ap" inputmode="numeric" value="' + esc(c.approx) + '"></label>' +
+        '<label>Заметка<textarea id="nt" rows="2">' + esc(c.note) + '</textarea></label>' +
+        (showWorks ? '<div class="lbl">Работы</div><div id="we"></div>' : '') +
+        (c.toPay != null ? '<label>Сумма к оплате, ₽<input id="tp" inputmode="numeric" value="' + esc(L.num(c.toPay)) + '"></label>' : '') +
+        '<label>Что исправили и почему (необязательно)<input id="why"></label>' +
+        '<button class="btn big" id="save">Сохранить исправления</button>';
+      const ed = showWorks ? worksEditor($('we'), c.group, c.works, { editAll: true }) : null;
+      const allClients = () => Object.keys(st.clients).map(k => st.clients[k]);
+      function showSel() {
+        $('csel').innerHTML = '<div class="card sel"><b>' + esc(client.name || '—') + '</b> ' + esc(client.phone || '') +
+          (client.id !== cl0.id ? ' <span class="warn">(было: ' + esc(cl0.name || '—') + ')</span>' : '') +
+          ' <button class="link" id="cchg">другой клиент</button></div>';
+        $('cchg').onclick = () => { $('cfind').hidden = false; $('cq').focus(); };
+      }
+      $('cq').oninput = () => {
+        const q = $('cq').value.trim().toLowerCase();
+        const res = q ? allClients().filter(x => (x.name + ' ' + x.phone).toLowerCase().indexOf(q) >= 0).slice(0, 8) : [];
+        $('cres').innerHTML = res.map(x => '<button class="pw" data-cid="' + esc(x.id) + '"><span>' + esc(x.name) + '</span><b>' + esc(x.phone || '') + '</b></button>').join('');
+      };
+      $('cres').onclick = e => { const b = e.target.closest('[data-cid]'); if (b) { client = st.clients[b.dataset.cid]; $('cfind').hidden = true; showSel(); } };
+      showSel();
+      $('save').onclick = () => {
+        if (!$('sz').value.trim()) return alert('Размер не может быть пустым');
+        // Отправляем только то, что поменяли: правки двух людей без интернета не затрут друг друга.
+        const p = {};
+        const now = { size: $('sz').value.trim(), group: $('gr').value, tire: $('tr').value.trim(), serial: $('sn').value.trim(),
+          disk: $('dk').checked, wait: $('wt').checked, approx: $('ap').value.trim(), note: $('nt').value.trim() };
+        Object.keys(now).forEach(k => {
+          const old = (k === 'disk' || k === 'wait') ? !!c[k] : String(c[k] == null ? '' : c[k]).trim();
+          if (now[k] !== old) p[k] = now[k];
+        });
+        if (client.id !== cl0.id) p.client = client.id;
+        if (ed) {
+          let works;
+          try { works = ed.get(); } catch (e) { return alert(e.message); }
+          if (JSON.stringify(works) !== JSON.stringify(ed0)) p.works = works;
+        }
+        if (c.toPay != null && L.num($('tp').value) !== L.num(c.toPay)) p.toPay = L.num($('tp').value);
+        const cn = $('cn').value.trim(), cp = $('cp').value.trim();
+        const clientFix = cl0.id && (cn !== (cl0.name || '') || cp !== (cl0.phone || ''));
+        if (clientFix && !cn) return alert('Название клиента не может быть пустым');
+        if (!Object.keys(p).length && !clientFix) return alert('Вы ничего не поменяли');
+        if (clientFix && !act('client', '', { id: cl0.id, name: cn, phone: cp, mgr: cl0.mgr })) return;
+        if (clientFix) act('comment', c.uid, { text: '✏ Клиент исправлен: ' + (cl0.name || '') + ' ' + (cl0.phone || '') + ' → ' + cn + ' ' + cp });
+        if (Object.keys(p).length) {
+          p.why = $('why').value.trim();
+          if (!act('edit', c.uid, p)) return;
+        }
+        saveAll(); toast('Исправлено'); back(); sync();
+      };
+      const ed0 = ed ? ed.get() : null;
+    });
+  }
+
   const HANDLERS = {
     inspect: formInspect, agree: formAgree, util: formUtil, hidden: formHidden, done: formDone, check: formCheck,
-    pay: formPay, reassign: formReassign,
-    start: c => { if (confirm('Начать ремонт ' + (c.num || c.size) + '?')) doAct('start', c.uid, {}); },
-    issue: c => { if (confirm('Выдать шину ' + (c.num || c.size) + ' клиенту?')) doAct('issue', c.uid, {}); }
+    pay: formPay, reassign: formReassign, issue: formIssue, edit: formEdit,
+    start: c => { if (confirm('Начать ремонт ' + (c.num || c.size) + '?')) doAct('start', c.uid, {}); }
   };
 
   function rejectsView() {
@@ -769,8 +1025,11 @@
 
   // ---------- нажатия ----------
   document.addEventListener('click', e => {
-    const t = e.target.closest('[data-uid],[data-tab],[data-accept],[data-act],[data-back],[data-sync],[data-cmt],[data-link],#notice,#bar');
+    if (e.target.closest('[data-bsel],[data-ball]')) return;  // галочки партии обрабатывает экран партии
+    const t = e.target.closest('[data-uid],[data-tab],[data-accept],[data-act],[data-back],[data-sync],[data-cmt],[data-link],[data-batch],[data-order],#notice,#bar');
     if (!t) return;
+    if (t.dataset.batch) return go('batch', { b: t.dataset.batch });
+    if (t.dataset.order) { const oc = st.cards[t.dataset.order]; return oc && makeOrder([oc]); }
     if (t.dataset.link != null) {
       const s = $('lnk').value.trim();
       const h = new URLSearchParams((s.split('#')[1] || ''));
