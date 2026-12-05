@@ -1,6 +1,6 @@
 // Учёт ремонта шин — телефон (версия 1.1, 03.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.2';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -418,9 +418,11 @@ const APP_VERSION = '1.1.1';
   }
   function worksTable(c) {
     if (!(c.works || []).length) return '';
+    const d = L.discOf(c.works, c.disc);
     return '<div class="lbl">Работы</div><table class="wt">' + c.works.map(w => '<tr><td>' + esc(w.name) + (w.wedge ? ' <small>(клинья)</small>' : '') +
       (w.qty > 1 ? ' ×' + w.qty : '') + '</td><td>' + rub(L.num(w.price) * (w.qty || 1)) + '</td></tr>').join('') +
-      '<tr class="tot"><td>Итого по работам</td><td>' + rub(L.sumWorks(c.works)) + '</td></tr></table>';
+      (d ? '<tr><td>Скидка 50% на 2-й и след. ремонты</td><td>−' + rub(d) + '</td></tr>' : '') +
+      '<tr class="tot"><td>Итого по работам</td><td>' + rub(L.sumWorks(c.works, c.disc)) + '</td></tr></table>';
   }
 
   function cardView(m, uid) {
@@ -494,9 +496,13 @@ const APP_VERSION = '1.1.1';
     const wp = gi >= 0 && P.wedge && P.wedge.length ? L.parsePrice(P.wedge[gi]) : { none: true };
     let rows = (init || []).map(w => Object.assign({}, w));
     let wedge = rows.some(w => w.wedge);
+    let disc = !!opts.disc;
     const prOf = id => { const x = items.find(i => i.w.id === id); return x ? x.pr : { manual: true, min: 0, price: 0 }; };
     const locked = r => !opts.editAll && (r.wedge || prOf(r.id).fixed);
-    const total = () => rows.reduce((s, r) => s + L.num(r.price) * (L.num(r.qty) || 1), 0);
+    const full = () => rows.reduce((s, r) => s + L.num(r.price) * (L.num(r.qty) || 1), 0);
+    const cut = () => opts.noDisc ? 0 : L.discOf(rows.map(r => ({ kind: r.kind, qty: r.qty, price: r.price })), disc);
+    const total = () => full() - cut();
+    const totalText = () => cut() ? rub(total()) + ' <small>(без скидки ' + rub(full()) + ', скидка −' + rub(cut()) + ')</small>' : rub(total());
     function hint(r) {
       const pr = prOf(r.id);
       if (r.wedge) return ' · клинья';
@@ -512,7 +518,8 @@ const APP_VERSION = '1.1.1';
           '<div class="wq"><label>шт<input type="number" inputmode="numeric" min="1" value="' + r.qty + '" data-i="' + i + '" data-f="qty"></label>' +
           '<label>₽ за шт<input type="number" inputmode="numeric" min="0" value="' + r.price + '" data-i="' + i + '" data-f="price"' + (locked(r) ? ' readonly' : '') + '></label>' +
           '<button class="x" data-del="' + i + '">✕</button></div></div>').join('') : '<div class="muted">Работы не выбраны</div>') + '</div>' +
-        '<div class="sum">Итого: <b data-total>' + rub(total()) + '</b></div>' +
+        (opts.noDisc ? '' : '<label class="chk"><input type="checkbox" data-disc' + (disc ? ' checked' : '') + '> Скидка 50% на 2-й и следующие ремонты (вулканизация; самый дорогой — по полной цене)</label>') +
+        '<div class="sum">Итого: <b data-total>' + totalText() + '</b></div>' +
         '<details class="pick"' + (rows.length ? '' : ' open') + '><summary>＋ Добавить работу</summary>' +
         (gi < 0 ? '<div class="muted">Группа прайса не выбрана — цены вводятся вручную</div>' : '') +
         items.map((x, k) => '<button class="pw" data-add="' + k + '"><span>' + esc(x.w.name) + '</span><b>' + esc(x.pr.text) + '</b></button>').join('') + '</details>';
@@ -521,10 +528,10 @@ const APP_VERSION = '1.1.1';
       const i = e.target.dataset.i;
       if (i == null) return;
       rows[i][e.target.dataset.f] = e.target.value;
-      box.querySelector('[data-total]').textContent = rub(total());
+      box.querySelector('[data-total]').innerHTML = totalText();
     };
     box.onclick = e => {
-      const b = e.target.closest('[data-add],[data-del],[data-wedge]');
+      const b = e.target.closest('[data-add],[data-del],[data-wedge],[data-disc]');
       if (!b) return;
       if (b.dataset.add != null) {
         e.preventDefault();
@@ -541,6 +548,9 @@ const APP_VERSION = '1.1.1';
           r.wedge = wedge; r.price = wedge ? wp.price : (prOf(r.id).price || 0);
         });
         draw();
+      } else if (b.dataset.disc != null) {
+        disc = b.checked;
+        box.querySelector('[data-total]').innerHTML = totalText();
       }
     };
     draw();
@@ -553,6 +563,7 @@ const APP_VERSION = '1.1.1';
         });
         return rows.map(r => ({ id: r.id, name: r.name, kind: r.kind, qty: Math.round(L.num(r.qty)) || 1, price: L.num(r.price), wedge: !!r.wedge }));
       },
+      disc: () => disc,
       rows: () => rows
     };
   }
@@ -731,7 +742,7 @@ const APP_VERSION = '1.1.1';
         '<label><input type="radio" name="dec" value="утиль"> Утиль</label></div>' +
         '<div class="hint" id="dh">Выберите работы — сумма уйдёт менеджеру на согласование.</div><div id="we"></div>' +
         '<label>Заметка (что нашли)<textarea id="nt" rows="2"></textarea></label><button class="btn big" id="save">Сохранить осмотр</button>';
-      const ed = worksEditor($('we'), c.group, c.works);
+      const ed = worksEditor($('we'), c.group, c.works, { disc: c.disc });
       f.querySelectorAll('input[name=dec]').forEach(r => r.onchange = () => {
         $('dh').textContent = r.value === 'утиль' && r.checked ? 'Утиль: добавьте только уже сделанный шиномонтаж (если был) — его клиент оплатит.' : 'Выберите работы — сумма уйдёт менеджеру на согласование.';
       });
@@ -740,7 +751,7 @@ const APP_VERSION = '1.1.1';
         let works;
         try { works = ed.get(); } catch (e) { return alert(e.message); }
         if (dec === 'ремонт' && !works.length) return alert('Выберите хотя бы одну работу');
-        submitForm('inspect', c.uid, { decision: dec, works: works, note: $('nt').value.trim() });
+        submitForm('inspect', c.uid, { decision: dec, works: works, disc: ed.disc(), note: $('nt').value.trim() });
       };
     });
   }
@@ -748,7 +759,7 @@ const APP_VERSION = '1.1.1';
     openForm('Скрытое повреждение · ' + (c.num || ''), f => {
       f.innerHTML = '<div class="hint">Добавьте новые работы. Шина уйдёт менеджеру на повторное согласование.</div><div id="we"></div>' +
         '<label>Что нашли<textarea id="nt" rows="2"></textarea></label><button class="btn big" id="save">Отправить на согласование</button>';
-      const ed = worksEditor($('we'), c.group, []);
+      const ed = worksEditor($('we'), c.group, [], { noDisc: true });
       $('save').onclick = () => {
         let works;
         try { works = ed.get(); } catch (e) { return alert(e.message); }
@@ -769,12 +780,12 @@ const APP_VERSION = '1.1.1';
         '<button class="btn big no" id="no">❌ Клиент отказался</button>' +
         '<div id="nobox" hidden class="card"><label>Сколько платит клиент (уже сделанный шиномонтаж), ₽<input id="sum" inputmode="numeric" value="' + L.montSum(c.works) + '"></label>' +
         '<div class="hint">0 — выдача бесплатно.</div><button class="btn big" id="nook">Подтвердить отказ</button></div>';
-      const ed = worksEditor($('we'), c.group, c.works, { editAll: true });
+      const ed = worksEditor($('we'), c.group, c.works, { editAll: true, disc: c.disc });
       $('yes').onclick = () => {
         let works;
         try { works = ed.get(); } catch (e) { return alert(e.message); }
         if (!works.length) return alert('Нет работ');
-        submitForm('agree', c.uid, { yes: true, works: works });
+        submitForm('agree', c.uid, { yes: true, works: works, disc: ed.disc() });
       };
       $('no').onclick = () => { $('nobox').hidden = false; $('sum').focus(); };
       $('nook').onclick = () => submitForm('agree', c.uid, { yes: false, sum: L.num($('sum').value) });
@@ -979,7 +990,7 @@ const APP_VERSION = '1.1.1';
         (c.toPay != null ? '<label>Сумма к оплате, ₽<input id="tp" inputmode="numeric" value="' + esc(L.num(c.toPay)) + '"></label>' : '') +
         '<label>Что исправили и почему (необязательно)<input id="why"></label>' +
         '<button class="btn big" id="save">Сохранить исправления</button>';
-      const ed = showWorks ? worksEditor($('we'), c.group, c.works, { editAll: true }) : null;
+      const ed = showWorks ? worksEditor($('we'), c.group, c.works, { editAll: true, disc: c.disc }) : null;
       const allClients = () => Object.keys(st.clients).map(k => st.clients[k]);
       function showSel() {
         $('csel').innerHTML = '<div class="card sel"><b>' + esc(client.name || '—') + '</b> ' + esc(client.phone || '') +
@@ -1009,6 +1020,7 @@ const APP_VERSION = '1.1.1';
           let works;
           try { works = ed.get(); } catch (e) { return alert(e.message); }
           if (JSON.stringify(works) !== JSON.stringify(ed0)) p.works = works;
+          if (ed.disc() !== !!c.disc) p.disc = ed.disc();
         }
         if (c.toPay != null && L.num($('tp').value) !== L.num(c.toPay)) p.toPay = L.num($('tp').value);
         const cn = $('cn').value.trim(), cp = $('cp').value.trim();
