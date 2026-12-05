@@ -29,9 +29,23 @@ var L = (function () {
   function has(p, role) { return !!p && (p.roles || []).indexOf(role) >= 0; }
   function anyRole(p, roles) { for (var i = 0; i < roles.length; i++) if (has(p, roles[i])) return true; return false; }
   function num(x) { var n = Number(String(x == null ? '' : x).replace(',', '.').replace(/\s/g, '')); return isFinite(n) ? n : 0; }
-  function sumWorks(ws) { var s = 0; (ws || []).forEach(function (w) { s += num(w.price) * (num(w.qty) || 1); }); return s; }
+  // Скидка 50% на 2-й и следующие ремонты одной шины (галочка disc, решение владельца 05.12.2026).
+  // Ремонт — только работы вида «ремонт» (горячая вулканизация, восстановление сектора); химка и шиномонтаж — по полной цене.
+  // Самый дорогой ремонт — по полной цене, остальные (и лишние штуки при «шт 2+») — за полцены.
+  function discOf(ws, disc) {
+    if (!disc) return 0;
+    var units = [];
+    (ws || []).forEach(function (w) { if (w.kind === 'ремонт') for (var i = 0; i < (Math.round(num(w.qty)) || 1); i++) units.push(num(w.price)); });
+    if (units.length < 2) return 0;
+    units.sort(function (a, b) { return b - a; });
+    var d = 0;
+    for (var j = 1; j < units.length; j++) d += units[j] / 2;
+    return Math.round(d);
+  }
+  function sumWorks(ws, disc) { var s = 0; (ws || []).forEach(function (w) { s += num(w.price) * (num(w.qty) || 1); }); return s - discOf(ws, disc); }
   function montSum(ws) { return sumWorks((ws || []).filter(function (w) { return w.kind === 'шиномонтаж'; })); }
-  function toPay(c) { return c.toPay != null ? num(c.toPay) : sumWorks(c.works); }
+  function toPay(c) { return c.toPay != null ? num(c.toPay) : sumWorks(c.works, c.disc); }
+  function discText(c) { var d = discOf(c.works, c.disc); return d ? ' (скидка 50% на 2-й и след. ремонты: −' + d + ' ₽)' : ''; }
   function paidOk(c) { return c.pay === 'оплачено' || c.pay === 'без оплаты'; }
   function isFinal(c) { return FINAL.indexOf(c.status) >= 0; }
   function cleanWorks(ws) {
@@ -136,6 +150,7 @@ var L = (function () {
     switch (a.type) {
       case 'inspect':
         card.works = cleanWorks(p.works);
+        card.disc = !!p.disc;
         card.toPay = null;
         ppl.inspected = who.name;
         if (p.decision === 'утиль') {
@@ -143,16 +158,17 @@ var L = (function () {
           log(card, a, who, 'Осмотр: утиль' + (str(p.note) ? ' — ' + str(p.note) : ''));
         } else {
           setStatus(card, S.AGREE, a, who);
-          log(card, a, who, 'Осмотр: ремонт на ' + sumWorks(card.works) + ' ₽' + (str(p.note) ? ' — ' + str(p.note) : ''));
+          log(card, a, who, 'Осмотр: ремонт на ' + sumWorks(card.works, card.disc) + ' ₽' + discText(card) + (str(p.note) ? ' — ' + str(p.note) : ''));
         }
         return '';
       case 'agree':
         if (p.yes) {
           if (p.works) card.works = cleanWorks(p.works);
+          if ('disc' in p) card.disc = !!p.disc;
           card.toPay = null; card.outcome = '';
           ppl.agreed = who.name;
           setStatus(card, S.QUEUE, a, who);
-          log(card, a, who, 'Клиент согласен: ' + sumWorks(card.works) + ' ₽');
+          log(card, a, who, 'Клиент согласен: ' + sumWorks(card.works, card.disc) + ' ₽' + discText(card));
         } else {
           card.outcome = 'отказ';
           card.toPay = Math.max(0, num(p.sum));
@@ -247,9 +263,13 @@ var L = (function () {
         if ('works' in p) {
           var nw = cleanWorks(p.works);
           if (JSON.stringify(nw) !== JSON.stringify(cleanWorks(card.works))) {
-            ch.push('Работы: ' + worksText(card.works) + ' (' + sumWorks(card.works) + ' ₽) → ' + worksText(nw) + ' (' + sumWorks(nw) + ' ₽)');
+            ch.push('Работы: ' + worksText(card.works) + ' (' + sumWorks(card.works, card.disc) + ' ₽) → ' + worksText(nw) + ' (' + sumWorks(nw, 'disc' in p ? !!p.disc : card.disc) + ' ₽)');
             card.works = nw;
           }
+        }
+        if ('disc' in p && !!p.disc !== !!card.disc) {
+          ch.push('Скидка 50% на 2-й и след. ремонты: ' + (card.disc ? 'да' : 'нет') + ' → ' + (p.disc ? 'да' : 'нет'));
+          card.disc = !!p.disc;
         }
         if ('toPay' in p && card.toPay != null && num(p.toPay) !== num(card.toPay)) {
           var tp = Math.max(0, num(p.toPay));
@@ -332,6 +352,6 @@ var L = (function () {
 
   return { S: S, FINAL: FINAL, ROLES: ROLES, PAY: PAY, METHODS: METHODS, RULES: RULES, NAMES: NAMES,
     EDITORS: EDITORS, EDIT_FIELDS: EDIT_FIELDS, HOW: HOW, canShip: canShip,
-    has: has, anyRole: anyRole, num: num, sumWorks: sumWorks, montSum: montSum, toPay: toPay, paidOk: paidOk,
+    has: has, anyRole: anyRole, num: num, sumWorks: sumWorks, discOf: discOf, montSum: montSum, toPay: toPay, paidOk: paidOk,
     isFinal: isFinal, apply: apply, actionsFor: actionsFor, parsePrice: parsePrice, guessGroup: guessGroup };
 })();
