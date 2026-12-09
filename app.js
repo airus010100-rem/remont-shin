@@ -1,6 +1,6 @@
 // Учёт ремонта шин — телефон (версия 1.1, 03.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
-const APP_VERSION = '1.2';
+const APP_VERSION = '1.2.1';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -234,6 +234,10 @@ const APP_VERSION = '1.2';
   const canAccept = p => L.anyRole(p, ['Мастер', 'Менеджер', 'Руководитель']);
   const cards = () => Object.keys(st.cards).map(k => st.cards[k]);
   const canOrder = p => L.anyRole(p, ['Менеджер', 'Руководитель']);
+  // 1.2.1 (09.12.2026): «Подобрать аналог» — только у Натальи; открывает бота «Помощник РЕМЭКА» с поиском по размеру
+  const canAnalog = p => !!p && /^Наталья(\s|$)/.test(String(p.name || '').trim());
+  const analogUrl = size => 'https://t.me/remeka_pomoshnik_bot?start=p_' +
+    btoa(unescape(encodeURIComponent(String(size).trim()))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const byNum = (a, b) => (Number(String(a.num).replace(/\D/g, '')) || 1e9) - (Number(String(b.num).replace(/\D/g, '')) || 1e9) || (a.created - b.created);
   const sortQ = (a, b) => (Number(!!b.wait) - Number(!!a.wait)) || ((a.since || 0) - (b.since || 0));
   const STATUSES = Object.keys(S).map(k => S[k]);
@@ -459,6 +463,7 @@ const APP_VERSION = '1.2';
     const small = [];
     if (acts.indexOf('edit') >= 0) small.push('<button class="btn" data-act="edit">' + ACT_LABEL.edit + '</button>');
     if (canOrder(p)) small.push('<button class="btn" data-order="' + esc(c.uid) + '">📄 Заказ-наряд PDF</button>');
+    if (canAnalog(p) && c.size) small.push('<a class="btn" href="' + esc(analogUrl(c.size)) + '" target="_blank" rel="noopener">🔎 Подобрать аналог со склада</a>');
     if (small.length) h += '<div class="acts">' + small.join('') + '</div>';
     if (c.batch) {
       const sib = cards().filter(x => x.batch === c.batch).sort(byNum);
