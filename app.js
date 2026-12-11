@@ -1,7 +1,7 @@
 // Учёт ремонта шин — телефон (версия 1.3, 11.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
 // 1.3: пуш-уведомления — кнопка «Включить уведомления», нажатие на уведомление открывает шину.
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.3.2';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -1215,6 +1215,26 @@ const APP_VERSION = '1.3.1';
     setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 60000);
     window.addEventListener('online', sync);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
-    if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+      // 1.3.2: при каждом открытии проверяем новую версию; пришла — перезагружаемся на неё сами
+      // (но не посреди заполнения формы: тогда — как только человек выйдет из формы).
+      const hadCtrl = !!navigator.serviceWorker.controller;  // первая установка — перезагружать не нужно
+      let reloading = false, lastCheck = 0;
+      navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+        const check = () => { if (Date.now() - lastCheck > 60000) { lastCheck = Date.now(); reg.update().catch(() => {}); } };
+        check();
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+      }).catch(() => {});
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadCtrl || reloading) return;
+        reloading = true;
+        const go = () => {
+          if (stack[stack.length - 1].v === 'form' || busy) return setTimeout(go, 2000);
+          toast('Обновление приложения…');
+          setTimeout(() => location.reload(), 600);
+        };
+        go();
+      });
+    }
   })();
 })();
