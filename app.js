@@ -1,6 +1,7 @@
-// Учёт ремонта шин — телефон (версия 1.1, 03.12.2026). Этап 1: клиентские шины.
+// Учёт ремонта шин — телефон (версия 1.3, 11.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
-const APP_VERSION = '1.2.1';
+// 1.3: пуш-уведомления — кнопка «Включить уведомления», нажатие на уведомление открывает шину.
+const APP_VERSION = '1.3';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -130,6 +131,8 @@ const APP_VERSION = '1.2.1';
       rebuild();
       busy = false;
       refresh();
+      if (openLater) { const o = openLater; openLater = null; if (me() && ((o.uid && st.cards[o.uid]) || (o.b && cards().some(c => c.batch === o.b)))) openFrom(o); }
+      pushCheck();
       await uploadPhotos();
     } catch (e) {
       if (e.server) srvErr = e.message; else netErr = e.message;
@@ -156,6 +159,98 @@ const APP_VERSION = '1.2.1';
       } finally { busy = false; }
     }
     if (done) { await kvSet('snap', snap); rebuild(); refresh(); }
+  }
+
+  // ---------- пуш-уведомления (1.3, концепция п. 9а) ----------
+  // Подписка телефона хранится на сервере (лист «Пуш-подписки»); отправляет уведомления remeka-server.
+  const PUSH_ROLES = ['Менеджер', 'Мастер', 'Шиномонтажник'];
+  const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = () => (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+  const pushCan = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
+  let pushInfo = { on: false };  // on, ep (адрес подписки), key (ключ сервера), sent (когда сообщили серверу), t (чья ссылка)
+  try { pushInfo = JSON.parse(localStorage.getItem('remont-push') || '{"on":false}'); } catch (e) {}
+  function savePush() { try { localStorage.setItem('remont-push', JSON.stringify(pushInfo)); } catch (e) {} }
+  function b64u(s) {
+    const b = atob((s + '='.repeat((4 - s.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(b, ch => ch.charCodeAt(0));
+  }
+  // none — не нужно (роль или сервер без пушей); ios-home — iPhone, открыто не со значка; unsupported; denied; off; on
+  function pushState(p) {
+    if (!snap || !snap.push || !L.anyRole(p, PUSH_ROLES)) return 'none';
+    if (!pushCan()) return isIOS && !standalone() ? 'ios-home' : 'unsupported';
+    if (Notification.permission === 'denied') return 'denied';
+    return pushInfo.on && Notification.permission === 'granted' ? 'on' : 'off';
+  }
+  async function pushRegister(force) {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && pushInfo.key && pushInfo.key !== snap.push) { await sub.unsubscribe().catch(() => {}); sub = null; }  // сервер сменил ключ
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(snap.push) });
+    const j = sub.toJSON();
+    if (force || j.endpoint !== pushInfo.ep || pushInfo.t !== cfg.t || Date.now() - (pushInfo.sent || 0) > 86400000) {
+      await api('pushSub', { sub: j, dev: isIOS ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Android' : 'Компьютер', lang: (window.I18N && I18N.lang) || 'ru' });
+      pushInfo.sent = Date.now(); pushInfo.t = cfg.t;
+    }
+    pushInfo.on = true; pushInfo.ep = j.endpoint; pushInfo.key = snap.push;
+    savePush();
+  }
+  async function pushOn() {
+    try {
+      const perm = await Notification.requestPermission();  // спросить можно только по нажатию — поэтому первым делом
+      if (perm !== 'granted') {
+        pushInfo.on = false; savePush(); render();
+        return alert(perm === 'denied' ? 'Уведомления запрещены. Разрешите их в настройках телефона для этого приложения.' : 'Уведомления не включены.');
+      }
+      await pushRegister(true);
+      toast('🔔 Уведомления включены');
+    } catch (e) { alert('Не получилось включить уведомления: ' + e.message); }
+    render();
+  }
+  async function pushOff() {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) { await api('pushUnsub', { endpoint: sub.endpoint }).catch(() => {}); await sub.unsubscribe(); }
+    } catch (e) {}
+    pushInfo = { on: false }; savePush();
+    toast('Уведомления выключены'); render();
+  }
+  async function pushTest() {
+    try { await pushRegister(false); await api('pushTest'); toast('Отправлено — уведомление придёт в течение минуты'); }
+    catch (e) { alert('Не получилось: ' + e.message); }
+  }
+  // После каждой связи с сервером: подписка жива и сервер о ней знает (раз в сутки напоминаем).
+  function pushCheck() {
+    const p = me();
+    if (!p || !pushInfo.on || !pushCan()) return;
+    if (Notification.permission !== 'granted') { pushInfo.on = false; savePush(); return; }
+    if (pushState(p) === 'on') pushRegister(false).catch(() => {});
+  }
+  function pushTop(p) {
+    const s = pushState(p);
+    if (s === 'off') return '<div class="pushbox"><button class="btn" data-push="on">🔔 Включить уведомления</button>' +
+      '<div class="hint">Новые шины и дела будут приходить на телефон, даже когда приложение закрыто.</div></div>';
+    if (s === 'ios-home') return '<div class="pushbox hint">🔔 Чтобы на iPhone приходили уведомления: откройте приложение в Safari → «Поделиться» → «На экран «Домой»» и дальше открывайте со значка.</div>';
+    return '';
+  }
+  function pushBottom(p) {
+    const s = pushState(p);
+    if (s === 'on') return '<div class="muted small pushline">🔔 Уведомления включены · <button class="lnk" data-push="test">Проверить</button> · <button class="lnk" data-push="off">Выключить</button></div>';
+    if (s === 'denied') return '<div class="muted small pushline">🔕 Уведомления запрещены в настройках телефона</div>';
+    if (s === 'unsupported') return '<div class="muted small pushline">🔕 Этот телефон не умеет уведомления (на iPhone нужна iOS 16.4 или новее)</div>';
+    return '';
+  }
+  // Открыть то, на что нажали в уведомлении: шину, партию или вкладку.
+  let openLater = null;  // шина ещё не пришла с сервера — открыть после обновления
+  function openFrom(o) {
+    if (!o) return;
+    if (!st || (o.uid && !st.cards[o.uid]) || (o.b && !cards().some(c => c.batch === o.b))) { openLater = o; if (!st) return; }
+    if (o.tab) { tab = o.tab; try { localStorage.setItem('remont-tab', tab); } catch (e) {} }
+    stack = [{ v: 'home' }];
+    if (o.uid && st.cards[o.uid]) stack.push({ v: 'card', uid: o.uid });
+    else if (o.b && cards().some(c => c.batch === o.b)) stack.push({ v: 'batch', b: o.b });
+    if (stack.length > 1) history.pushState({ d: stack.length }, '');
+    render(); window.scrollTo(0, 0);
   }
 
   // ---------- верхняя строка ----------
@@ -265,7 +360,7 @@ const APP_VERSION = '1.2.1';
     const p = me();
     const tabs = tabsFor(p);
     if (!tabs.some(t => t[0] === tab)) tab = tabs[0][0];
-    let h = '<div class="who">' + esc(p.name) + ' <small>' + esc(p.roles.join(', ')) + '</small></div>';
+    let h = '<div class="who">' + esc(p.name) + ' <small>' + esc(p.roles.join(', ')) + '</small></div>' + pushTop(p);
     if (tabs.length > 1) h += '<div class="tabs">' + tabs.map(t => '<button data-tab="' + t[0] + '" class="' + (t[0] === tab ? 'on' : '') + '">' + t[1] + '</button>').join('') + '</div>';
     if (canAccept(p) && tab !== 'people') h += '<button class="btn big" data-accept>＋ Приёмка шины</button>';
     const all = cards();
@@ -307,7 +402,8 @@ const APP_VERSION = '1.2.1';
     } else {
       body = '<div class="empty">Для ваших ролей (' + esc(p.roles.join(', ')) + ') дела появятся на следующих этапах.</div>';
     }
-    m.innerHTML = h + body + '<div class="muted small ver">Версия ' + APP_VERSION + '</div>';
+    const pb = pushBottom(p);
+    m.innerHTML = h + body + pb + '<div class="muted small ver' + (pb ? ' wp' : '') + '">Версия ' + APP_VERSION + '</div>';
     if (tab === 'people') peopleView();
     if (tab === 'all') bindAllFilters();
   }
@@ -1062,8 +1158,9 @@ const APP_VERSION = '1.2.1';
   // ---------- нажатия ----------
   document.addEventListener('click', e => {
     if (e.target.closest('[data-bsel],[data-ball]')) return;  // галочки партии обрабатывает экран партии
-    const t = e.target.closest('[data-uid],[data-tab],[data-accept],[data-act],[data-back],[data-sync],[data-cmt],[data-link],[data-batch],[data-order],#notice,#bar');
+    const t = e.target.closest('[data-uid],[data-tab],[data-accept],[data-act],[data-back],[data-sync],[data-cmt],[data-link],[data-batch],[data-order],[data-push],#notice,#bar');
     if (!t) return;
+    if (t.dataset.push) return t.dataset.push === 'on' ? pushOn() : t.dataset.push === 'off' ? pushOff() : pushTest();
     if (t.dataset.batch) return go('batch', { b: t.dataset.batch });
     if (t.dataset.order) { const oc = st.cards[t.dataset.order]; return oc && makeOrder([oc]); }
     if (t.dataset.link != null) {
@@ -1103,10 +1200,18 @@ const APP_VERSION = '1.2.1';
     if (relinked) snap = null;  // открыли другую личную ссылку — загрузить заново
     rebuild();
     render();
+    // Открыли нажатием на уведомление: ?open_uid=… / ?open_b=… / ?open_tab=…
+    const q = new URLSearchParams(location.search), o = {};
+    ['uid', 'b', 'tab'].forEach(k => { if (q.get('open_' + k)) o[k] = q.get('open_' + k); });
+    if (Object.keys(o).length) { history.replaceState(null, '', location.pathname); openFrom(o); }
+    // Приложение уже было открыто — уведомление присылает, что показать; заодно обновляем данные.
+    if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => {
+      if (e.data && e.data.open) { openFrom(e.data.open); sync(); }
+    });
     sync();
     setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 60000);
     window.addEventListener('online', sync);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
-    if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+    if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
   })();
 })();
