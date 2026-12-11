@@ -1,6 +1,6 @@
 // Хранит файлы приложения в телефоне, чтобы оно открывалось без интернета.
 // После правки файлов на GitHub поменяйте номер версии ниже (remont-v2, remont-v3 …).
-const C = 'remont-v7';  // 1.2.1 — 09.12.2026: отступ между кнопками «Исправить данные» и «Заказ-наряд PDF»; 1.2 — 05.12.2026: скидка 50% на 2-й и след. ремонты (v5 — 1.1.1, v4 — 1.1)
+const C = 'remont-v8';  // 1.3 — 11.12.2026: пуш-уведомления; 1.2.1 — 09.12.2026 (v7); 1.2 — 05.12.2026 (v6); v5 — 1.1.1, v4 — 1.1
 const FILES = ['./', './index.html', './app.js', './logic.js', './i18n.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './spravochnik.json'];
 
 self.addEventListener('install', e => {
@@ -19,5 +19,37 @@ self.addEventListener('fetch', e => {
     const hit = await c.match(e.request, { ignoreSearch: true });
     const net = fetch(e.request).then(r => { if (r.ok) c.put(e.request, r.clone()); return r; }).catch(() => hit);
     return hit || net;
+  }));
+});
+
+// ---------- пуш-уведомления (1.3) ----------
+// Сервер присылает { title, body, open: { uid | b | tab }, id }. Показываем всегда (iPhone отключает подписку, если пуш пришёл без показа).
+self.addEventListener('push', e => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch (er) { d = { title: 'Ремонт шин', body: e.data ? e.data.text() : '' }; }
+  const open = d.open || {};
+  e.waitUntil(self.registration.showNotification(d.title || 'Ремонт шин', {
+    body: d.body || '',
+    icon: 'icon-192.png',
+    badge: 'icon-192.png',
+    tag: d.id || undefined,
+    data: { open: open }
+  }));
+});
+// Нажали на уведомление — открыть приложение (уже открытое — показать нужную шину).
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  const open = (e.notification.data && e.notification.data.open) || {};
+  const q = new URLSearchParams();
+  Object.keys(open).forEach(k => q.set('open_' + k, open[k]));
+  const url = new URL('./' + (q.toString() ? '?' + q : ''), self.registration.scope).href;
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(list => {
+    for (const w of list) {
+      if (w.url.indexOf(self.registration.scope) === 0 && 'focus' in w) {
+        w.postMessage({ open: open });
+        return w.focus();
+      }
+    }
+    return self.clients.openWindow(url);
   }));
 });
