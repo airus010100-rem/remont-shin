@@ -1,6 +1,6 @@
 // Хранит файлы приложения в телефоне, чтобы оно открывалось без интернета.
 // После правки файлов на GitHub поменяйте номер версии ниже (remont-v2, remont-v3 …).
-const C = 'remont-v10';  // 1.3.2 — 12.12.2026: само обновляется при открытии; 1.3.1 (v9) — кнопка уведомлений у всех ролей; 1.3 (v8) — 11.12.2026: пуш-уведомления; 1.2.1 — 09.12.2026 (v7); 1.2 — 05.12.2026 (v6); v5 — 1.1.1, v4 — 1.1
+const C = 'remont-v11';  // 1.3.3 — 12.12.2026: цифра непрочитанных уведомлений на значке; 1.3.2 (v10) — само обновляется при открытии; 1.3.1 (v9) — кнопка уведомлений у всех ролей; 1.3 (v8) — 11.12.2026: пуш-уведомления; 1.2.1 — 09.12.2026 (v7); 1.2 — 05.12.2026 (v6); v5 — 1.1.1, v4 — 1.1
 const FILES = ['./', './index.html', './app.js', './logic.js', './i18n.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './spravochnik.json'];
 
 self.addEventListener('install', e => {
@@ -9,7 +9,7 @@ self.addEventListener('install', e => {
   self.skipWaiting();
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== C).map(x => caches.delete(x)))));
+  e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== C && x !== BADGE).map(x => caches.delete(x)))));
   self.clients.claim();
 });
 // Сначала из памяти телефона (быстро и без сети), заодно тихо обновляем из интернета.
@@ -25,17 +25,40 @@ self.addEventListener('fetch', e => {
 
 // ---------- пуш-уведомления (1.3) ----------
 // Сервер присылает { title, body, open: { uid | b | tab }, id }. Показываем всегда (iPhone отключает подписку, если пуш пришёл без показа).
+// Цифра на значке (1.3.3, решение владельца 12.12.2026): сколько уведомлений пришло с последнего открытия приложения.
+// Счётчик — в отдельном хранилище BADGE (его не стирает смена версии); приложение обнуляет его, когда его открывают.
+const BADGE = 'remont-badge';
+async function badgeAdd() {
+  const c = await caches.open(BADGE);
+  const r = await c.match('./badge-n');
+  const n = (r ? Number(await r.text()) || 0 : 0) + 1;
+  await c.put('./badge-n', new Response(String(n)));
+  try { if (self.navigator.setAppBadge) await self.navigator.setAppBadge(n); } catch (er) {}
+}
+async function onPush(d) {
+  const open = d.open || {};
+  // Приложение сейчас открыто и на экране — человек и так видит, цифру не прибавляем.
+  const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const seen = wins.some(w => w.visibilityState === 'visible');
+  await Promise.all([
+    self.registration.showNotification(d.title || 'Ремонт шин', {
+      body: d.body || '',
+      icon: 'icon-192.png',
+      badge: 'icon-192.png',
+      tag: d.id || undefined,
+      data: { open: open }
+    }),
+    seen ? null : badgeAdd()
+  ]);
+}
 self.addEventListener('push', e => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch (er) { d = { title: 'Ремонт шин', body: e.data ? e.data.text() : '' }; }
-  const open = d.open || {};
-  e.waitUntil(self.registration.showNotification(d.title || 'Ремонт шин', {
-    body: d.body || '',
-    icon: 'icon-192.png',
-    badge: 'icon-192.png',
-    tag: d.id || undefined,
-    data: { open: open }
-  }));
+  e.waitUntil(onPush(d));
+});
+// Только для проверки на стенде (localhost): изобразить приход пуша.
+self.addEventListener('message', e => {
+  if (location.hostname === 'localhost' && e.data && e.data.testPush) e.waitUntil(onPush(e.data.testPush));
 });
 // Нажали на уведомление — открыть приложение (уже открытое — показать нужную шину).
 self.addEventListener('notificationclick', e => {
