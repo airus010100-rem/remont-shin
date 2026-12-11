@@ -1,7 +1,7 @@
 // Учёт ремонта шин — телефон (версия 1.3, 11.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
 // 1.3: пуш-уведомления — кнопка «Включить уведомления», нажатие на уведомление открывает шину.
-const APP_VERSION = '1.3.2';
+const APP_VERSION = '1.3.3';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -242,6 +242,12 @@ const APP_VERSION = '1.3.2';
     if (s === 'denied') return '<div class="muted small pushline">🔕 Уведомления запрещены в настройках телефона</div>';
     if (s === 'unsupported') return '<div class="muted small pushline">🔕 Этот телефон не умеет уведомления (на iPhone нужна iOS 16.4 или новее)</div>';
     return '';
+  }
+  // Цифра на значке (1.3.3): приложение открыли — все уведомления считаются прочитанными.
+  function badgeClear() {
+    if (document.visibilityState !== 'visible') return;
+    if (window.caches) caches.open('remont-badge').then(c => c.put('./badge-n', new Response('0'))).catch(() => {});
+    if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
   }
   // Открыть то, на что нажали в уведомлении: шину, партию или вкладку.
   let openLater = null;  // шина ещё не пришла с сервера — открыть после обновления
@@ -1203,6 +1209,8 @@ const APP_VERSION = '1.3.2';
     if (relinked) snap = null;  // открыли другую личную ссылку — загрузить заново
     rebuild();
     render();
+    badgeClear();
+    document.addEventListener('visibilitychange', badgeClear);
     // Открыли нажатием на уведомление: ?open_uid=… / ?open_b=… / ?open_tab=…
     const q = new URLSearchParams(location.search), o = {};
     ['uid', 'b', 'tab'].forEach(k => { if (q.get('open_' + k)) o[k] = q.get('open_' + k); });
