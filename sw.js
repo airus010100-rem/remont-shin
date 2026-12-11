@@ -1,10 +1,11 @@
 // Хранит файлы приложения в телефоне, чтобы оно открывалось без интернета.
 // После правки файлов на GitHub поменяйте номер версии ниже (remont-v2, remont-v3 …).
-const C = 'remont-v9';  // 1.3.1 — 12.12.2026: кнопка уведомлений у всех ролей; 1.3 (v8) — 11.12.2026: пуш-уведомления; 1.2.1 — 09.12.2026 (v7); 1.2 — 05.12.2026 (v6); v5 — 1.1.1, v4 — 1.1
+const C = 'remont-v10';  // 1.3.2 — 12.12.2026: само обновляется при открытии; 1.3.1 (v9) — кнопка уведомлений у всех ролей; 1.3 (v8) — 11.12.2026: пуш-уведомления; 1.2.1 — 09.12.2026 (v7); 1.2 — 05.12.2026 (v6); v5 — 1.1.1, v4 — 1.1
 const FILES = ['./', './index.html', './app.js', './logic.js', './i18n.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './spravochnik.json'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(C).then(c => c.addAll(FILES)));
+  // cache: 'reload' — брать файлы прямо с GitHub, а не из кэша браузера (иначе новая версия могла получить старый app.js).
+  e.waitUntil(caches.open(C).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))));
   self.skipWaiting();
 });
 self.addEventListener('activate', e => {
