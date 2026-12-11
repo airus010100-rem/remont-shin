@@ -1,7 +1,7 @@
 // Учёт ремонта шин — телефон (версия 1.3, 11.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
 // 1.3: пуш-уведомления — кнопка «Включить уведомления», нажатие на уведомление открывает шину.
-const APP_VERSION = '1.3';
+const APP_VERSION = '1.3.1';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -163,6 +163,8 @@ const APP_VERSION = '1.3';
 
   // ---------- пуш-уведомления (1.3, концепция п. 9а) ----------
   // Подписка телефона хранится на сервере (лист «Пуш-подписки»); отправляет уведомления remeka-server.
+  // Кому приходят уведомления о шинах (концепция п. 9а). Кнопку видят все (1.3.1, просьба владельца 12.12.2026):
+  // руководителю и администратору пока приходит только «Проверка».
   const PUSH_ROLES = ['Менеджер', 'Мастер', 'Шиномонтажник'];
   const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const standalone = () => (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
@@ -176,7 +178,7 @@ const APP_VERSION = '1.3';
   }
   // none — не нужно (роль или сервер без пушей); ios-home — iPhone, открыто не со значка; unsupported; denied; off; on
   function pushState(p) {
-    if (!snap || !snap.push || !L.anyRole(p, PUSH_ROLES)) return 'none';
+    if (!snap || !snap.push || !p) return 'none';
     if (!pushCan()) return isIOS && !standalone() ? 'ios-home' : 'unsupported';
     if (Notification.permission === 'denied') return 'denied';
     return pushInfo.on && Notification.permission === 'granted' ? 'on' : 'off';
@@ -229,7 +231,8 @@ const APP_VERSION = '1.3';
   function pushTop(p) {
     const s = pushState(p);
     if (s === 'off') return '<div class="pushbox"><button class="btn" data-push="on">🔔 Включить уведомления</button>' +
-      '<div class="hint">Новые шины и дела будут приходить на телефон, даже когда приложение закрыто.</div></div>';
+      '<div class="hint">' + (L.anyRole(p, PUSH_ROLES) ? 'Новые шины и дела будут приходить на телефон, даже когда приложение закрыто.'
+        : 'Для ваших ролей уведомлений о шинах пока нет — можно включить и проверить, что телефон их принимает.') + '</div></div>';
     if (s === 'ios-home') return '<div class="pushbox hint">🔔 Чтобы на iPhone приходили уведомления: откройте приложение в Safari → «Поделиться» → «На экран «Домой»» и дальше открывайте со значка.</div>';
     return '';
   }
