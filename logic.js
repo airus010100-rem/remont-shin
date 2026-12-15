@@ -1,8 +1,10 @@
-// Учёт ремонта шин — правила движения шины (версия 1.1, 03.12.2026).
+// Учёт ремонта шин — правила движения шины (версия 1.4, 15.12.2026).
 // Этот файл один и тот же в телефоне (logic.js) и на сервере (вставлен в Code.gs).
 // Телефон применяет действие сразу (работает без интернета), сервер — когда действие до него дошло.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), исправление данных карточки,
 //      партия шин (одна приёмка — несколько карточек с общим номером П-…; действия над партией = действия над каждой шиной).
+// 1.4: этап 2 «Склад» (концепция п. 4, 5, 5б): задание со склада — ходовой размер («склад») или шина под клиента;
+//      «Не могу найти» → нашлась / нет на складе; дела кладовщика «обновить 1С» (поле todo1c).
 var L = (function () {
   var S = {
     NEW: 'Принята — ждёт осмотра',
@@ -15,13 +17,30 @@ var L = (function () {
     ISSUE: 'К выдаче',
     DONE: 'Выдана',
     UTILIZED: 'Утилизирована',
-    SENT: 'Отправлена в ТК'
+    SENT: 'Отправлена в ТК',
+    // 1.4 — шины со склада
+    TASK: 'Задание — ждёт осмотра',
+    WQUEUE: 'Осмотрена — в очереди на ремонт',
+    LOST: 'Не найдена — ждёт проверки',
+    READY1C: 'Готова — обновить 1С',
+    UTIL1C: 'Утиль — обновить 1С',
+    WO1C: 'Нет на складе — списать в 1С',
+    DECIDE: 'Замена или возврат — решить с клиентом',
+    SALE: 'В продаже',
+    SCRAP: 'Утиль (реал.)',
+    WRITTEN: 'Списана',
+    CLOSED: 'Закрыта — замена или возврат'
   };
-  var FINAL = [S.DONE, S.UTILIZED, S.SENT];
+  var FINAL = [S.DONE, S.UTILIZED, S.SENT, S.SALE, S.SCRAP, S.WRITTEN, S.CLOSED];
+  // Вид шины: клиентская (приёмка от клиента), склад (ходовой размер), под клиента (со склада, продана клиенту).
+  var K = { C: 'клиентская', W: 'склад', U: 'под клиента' };
+  function kindOf(c) { return c && (c.kind === K.W || c.kind === K.U) ? c.kind : K.C; }
+  // Что кладовщик делает в 1С (todo1c).
+  var TODO1C = { 'готова': 'шина готова к продаже — на склад готовой продукции', 'утиль': 'поставить «Утиль (реал.)»', 'списать': 'списать — шины нет на складе' };
   var EDITORS = ['Менеджер', 'Мастер', 'Кладовщик', 'Руководитель', 'Администратор'];
   // Поля карточки, которые можно исправить, и как они называются в истории.
   var EDIT_FIELDS = { size: 'Размер', group: 'Группа прайса', tire: 'Шина', serial: 'Серийный №', disk: 'На диске',
-    wait: 'Машина ждёт', approx: 'Примерная цена', note: 'Заметка' };
+    wait: 'Машина ждёт', approx: 'Примерная цена', note: 'Заметка', art: 'Артикул', code: 'Что сделано (код 1С)' };
   var ROLES = ['Менеджер', 'Мастер', 'Шиномонтажник', 'Кладовщик', 'Руководитель', 'Администратор'];
   var PAY = ['не оплачено', 'предоплата', 'оплачено', 'без оплаты'];
   var METHODS = ['наличные', 'перевод', 'безнал'];
@@ -60,24 +79,31 @@ var L = (function () {
   var RULES = {
     client: { roles: ['Менеджер', 'Мастер', 'Шиномонтажник', 'Кладовщик', 'Руководитель', 'Администратор'] },
     create: { roles: ['Мастер', 'Менеджер', 'Руководитель'] },
-    inspect: { roles: ['Мастер'], from: [S.NEW] },
+    task: { roles: ['Мастер', 'Менеджер', 'Руководитель'] },
+    inspect: { roles: ['Мастер'], from: [S.NEW, S.TASK] },
+    lost: { roles: ['Мастер'], from: [S.TASK] },
+    found: { roles: ['Кладовщик', 'Менеджер', 'Руководитель'], from: [S.LOST] },
+    nostock: { roles: ['Кладовщик', 'Менеджер', 'Руководитель'], from: [S.LOST] },
     agree: { roles: ['Менеджер', 'Руководитель'], from: [S.AGREE] },
     util: { roles: ['Менеджер', 'Руководитель'], from: [S.UTIL] },
-    start: { roles: ['Мастер'], from: [S.QUEUE] },
-    hidden: { roles: ['Мастер'], from: [S.REPAIR] },
+    decide: { roles: ['Менеджер', 'Руководитель'], from: [S.DECIDE] },
+    start: { roles: ['Мастер'], from: [S.QUEUE, S.WQUEUE] },
+    hidden: { roles: ['Мастер'], from: [S.REPAIR], kinds: [K.C] },
     done: { roles: ['Мастер'], from: [S.REPAIR] },
     check: { roles: ['Мастер'], from: [S.CHECK] },
-    pay: { roles: ['Менеджер', 'Руководитель'] },
-    issue: { roles: ['Мастер', 'Менеджер', 'Кладовщик', 'Руководитель'], from: [S.ISSUE, S.PAY] },
+    pay: { roles: ['Менеджер', 'Руководитель'], kinds: [K.C, K.U] },
+    issue: { roles: ['Мастер', 'Менеджер', 'Кладовщик', 'Руководитель'], from: [S.ISSUE, S.PAY], kinds: [K.C, K.U] },
+    c1: { roles: ['Кладовщик', 'Руководитель'] },
     reassign: { roles: ['Руководитель'] },
     edit: { roles: EDITORS },
     comment: { roles: ROLES }
   };
   var NAMES = {
-    client: 'Клиент', create: 'Приёмка', inspect: 'Осмотр', agree: 'Согласование', util: 'Утиль — решение клиента',
+    client: 'Клиент', create: 'Приёмка', task: 'Задание со склада', inspect: 'Осмотр', agree: 'Согласование', util: 'Утиль — решение клиента',
     start: 'Начат ремонт', hidden: 'Скрытое повреждение', done: 'Ремонт закончен', check: 'Проверка',
     pay: 'Оплата', issue: 'Выдача / отгрузка', reassign: 'Передана другому менеджеру', edit: 'Исправление карточки',
-    comment: 'Комментарий'
+    comment: 'Комментарий', lost: 'Не может найти на складе', found: 'Шина нашлась', nostock: 'Нет на складе',
+    decide: 'Замена или возврат', c1: 'Обновлено в 1С'
   };
   var HOW = ['самовывоз', 'ТК'];
   function canShip(c) { return c.outcome !== 'утиль — оставляет'; }  // шина остаётся у нас — отгружать нечего
@@ -91,6 +117,7 @@ var L = (function () {
     c.hist = c.hist || [];
     c.hist.push({ t: a.t, by: who.name, what: what });
   }
+  function todo(c, a, what) { c.todo1c = what; c.todoT = a.t; }
   function afterPayCheck(c, a, who) {
     if (c.status === S.PAY && paidOk(c)) setStatus(c, c.outcome === 'утиль — оставляет' ? S.UTILIZED : S.ISSUE, a, who);
   }
@@ -134,25 +161,78 @@ var L = (function () {
       return '';
     }
 
+    // 1.4: задание со склада — ходовой размер (менеджер, руководитель или мастер сам) или под клиента (менеджер, руководитель).
+    if (a.type === 'task') {
+      if (!a.uid) return 'Нет номера карточки';
+      if (state.cards[a.uid]) return '';  // уже есть (повторная отправка)
+      var tk = p.kind === K.U ? K.U : K.W;
+      if (tk === K.U && !anyRole(who, ['Менеджер', 'Руководитель'])) return 'Задание под клиента даёт менеджер или руководитель';
+      var art = str(p.art, 40);
+      if (!art) return 'Нет артикула';
+      if (!str(p.size, 80)) return 'Нет размера';
+      var tcl = null;
+      if (tk === K.U) { tcl = state.clients[p.client]; if (!tcl) return 'Клиент не найден'; }
+      // Менеджер шины под клиента — тот, кто дал задание (концепция п. 2); руководитель даёт — менеджер клиента.
+      var tmgr = has(who, 'Менеджер') ? who.id : (tcl ? tcl.mgr || '' : '');
+      var w = {
+        uid: a.uid, num: '', batch: str(p.batch, 60), batchNum: '', kind: tk, client: tcl ? tcl.id : '', mgr: tmgr,
+        art: art, store: str(p.store, 60), depth: str(p.depth, 20), code0: str(p.code0, 100), code: '',
+        size: str(p.size, 80), group: str(p.group, 200), tire: str(p.tire, 200), serial: '',
+        disk: false, wait: false, approx: '', note: str(p.note, 1000),
+        works: [], toPay: null, pay: tk === K.U ? (PAY.indexOf(p.pay) >= 0 ? p.pay : 'оплачено') : 'без оплаты', method: '', outcome: '', again: false,
+        todo1c: '', created: a.t, people: { accepted: who.name }, photos: [], hist: []
+      };
+      state.cards[a.uid] = w;
+      setStatus(w, S.TASK, a, who);
+      log(w, a, who, (tk === K.U ? 'Задание под клиента' : 'Задание со склада') + ': арт. ' + art +
+        (w.batch && num(p.of) > 1 ? ', в партии из ' + num(p.of) + ' шин' : '') + (tk === K.U ? ', оплата: ' + w.pay : '') +
+        (w.note ? ' — ' + w.note : ''));
+      return '';
+    }
+
     var card = state.cards[a.uid];
     if (!card) return 'Шина не найдена';
+    var kd = kindOf(card);
+    if (rule.kinds && rule.kinds.indexOf(kd) < 0) return '«' + NAMES[a.type] + '» — не для складской шины';
     if (rule.from && rule.from.indexOf(card.status) < 0) {
       return 'Уже «' + card.status + '»' + (card.statusBy ? ' — сделал(а) ' + card.statusBy : '');
     }
     if (isFinal(card)) {
-      // Закрытую шину: комментарий — всем; оплата — если отгрузили без оплаты; исправление — только руководитель.
+      // Закрытую шину: комментарий — всем; оплата — если отгрузили без оплаты; исправление — только руководитель;
+      // «Обновлено в 1С» — если у кладовщика осталось дело по этой шине.
       if (a.type === 'edit' && !has(who, 'Руководитель')) return 'Закрытую шину исправляет только руководитель';
       if (a.type === 'pay' && !card.unpaid) return 'Шина уже закрыта: «' + card.status + '»';
-      if (['comment', 'edit', 'pay'].indexOf(a.type) < 0) return 'Шина уже закрыта: «' + card.status + '»';
+      if (['comment', 'edit', 'pay', 'c1'].indexOf(a.type) < 0) return 'Шина уже закрыта: «' + card.status + '»';
     }
     var ppl = card.people = card.people || {};
 
     switch (a.type) {
       case 'inspect':
-        card.works = cleanWorks(p.works);
-        card.disc = !!p.disc;
+        card.works = kd === K.C ? cleanWorks(p.works) : [];
+        card.disc = kd === K.C ? !!p.disc : false;
         card.toPay = null;
         ppl.inspected = who.name;
+        if (kd !== K.C) {
+          // Склад и под клиента: согласования нет, работ с ценами нет (решение владельца 15.12) —
+          // мастер решает сам (ремонт / годна / утиль) и пишет «Что сделано» кодом 1С.
+          if ('code' in p) card.code = str(p.code, 100);
+          var ct = card.code ? ', что сделано: ' + card.code : '';
+          var nt = str(p.note) ? ' — ' + str(p.note) : '';
+          if (p.decision === 'утиль') {
+            todo(card, a, 'утиль');
+            setStatus(card, kd === K.W ? S.UTIL1C : S.DECIDE, a, who);
+            log(card, a, who, 'Осмотр: утиль' + ct + (kd === K.U ? ' — менеджеру: замена или возврат денег' : '') + nt);
+          } else if (p.decision === 'годна') {
+            if (kd === K.W) { todo(card, a, 'готова'); setStatus(card, S.READY1C, a, who); }
+            else setStatus(card, paidOk(card) ? S.ISSUE : S.PAY, a, who);
+            log(card, a, who, 'Осмотр: годна без ремонта' + ct + nt);
+          } else {
+            if (!card.code) return 'Отметьте, что нужно сделать';
+            setStatus(card, S.WQUEUE, a, who);
+            log(card, a, who, 'Осмотр: ремонт' + ct + nt);
+          }
+          return '';
+        }
         if (p.decision === 'утиль') {
           setStatus(card, S.UTIL, a, who);
           log(card, a, who, 'Осмотр: утиль' + (str(p.note) ? ' — ' + str(p.note) : ''));
@@ -211,9 +291,14 @@ var L = (function () {
         return '';
       case 'check':
         ppl.checked = who.name;
-        if (p.ok) {
+        if (p.ok && kd !== K.C && 'code' in p) card.code = str(p.code, 100);
+        if (p.ok && kd === K.W) {
+          todo(card, a, 'готова');
+          setStatus(card, S.READY1C, a, who);
+          log(card, a, who, 'Проверка пройдена — кладовщику обновить 1С' + (card.code ? ' (что сделано: ' + card.code + ')' : ''));
+        } else if (p.ok) {
           setStatus(card, paidOk(card) ? S.ISSUE : S.PAY, a, who);
-          log(card, a, who, 'Проверка пройдена — шина готова');
+          log(card, a, who, 'Проверка пройдена — шина готова' + (kd === K.U && card.code ? ' (что сделано: ' + card.code + ')' : ''));
         } else {
           setStatus(card, S.REPAIR, a, who);
           log(card, a, who, 'Проверка не пройдена — обратно в ремонт' + (str(p.note) ? ' — ' + str(p.note) : ''));
@@ -224,7 +309,7 @@ var L = (function () {
         card.pay = p.pay;
         card.method = METHODS.indexOf(p.method) >= 0 ? p.method : '';
         ppl.paid = who.name;
-        log(card, a, who, 'Оплата: ' + p.pay + (card.method ? ' (' + card.method + ')' : '') + ', сумма ' + toPay(card) + ' ₽');
+        log(card, a, who, 'Оплата: ' + p.pay + (card.method ? ' (' + card.method + ')' : '') + (kd === K.C ? ', сумма ' + toPay(card) + ' ₽' : ''));
         if (card.unpaid && paidOk(card)) { card.unpaid = false; log(card, a, who, 'Долг за отгруженную шину закрыт'); }
         afterPayCheck(card, a, who);
         return '';
@@ -279,6 +364,43 @@ var L = (function () {
         if (!ch.length) return 'Ничего не изменилось';
         log(card, a, who, '✏ Исправлено: ' + ch.join('; ') + (str(p.why) ? ' — ' + str(p.why) : ''));
         return '';
+      // 1.4: шина не найдена на складе (концепция п. 5б)
+      case 'lost':
+        card.lostFrom = card.status;
+        ppl.lost = who.name;
+        setStatus(card, S.LOST, a, who);
+        log(card, a, who, 'Не могу найти шину на складе (арт. ' + (card.art || '—') + ')');
+        return '';
+      case 'found':
+        setStatus(card, card.lostFrom && card.lostFrom !== S.LOST ? card.lostFrom : S.TASK, a, who);
+        card.lostFrom = '';
+        log(card, a, who, 'Шина нашлась — задание снова у мастера');
+        return '';
+      case 'nostock':
+        todo(card, a, 'списать');
+        setStatus(card, kd === K.U ? S.DECIDE : S.WO1C, a, who);
+        log(card, a, who, 'Подтверждено: шины нет на складе — кладовщику списать в 1С' + (kd === K.U ? '; менеджеру: замена или возврат денег' : ''));
+        return '';
+      case 'decide':
+        var hw = p.how === 'замена' ? 'замена' : p.how === 'возврат' ? 'возврат' : '';
+        if (!hw) return 'Выберите: замена или возврат денег';
+        card.outcome = hw === 'замена' ? 'замена — новое задание' : 'возврат денег';
+        setStatus(card, S.CLOSED, a, who);
+        log(card, a, who, (hw === 'замена' ? 'Клиенту — замена (новое задание с другим артикулом)' : 'Клиенту — возврат денег') + (str(p.note) ? ' — ' + str(p.note) : ''));
+        return '';
+      case 'c1':
+        if (!card.todo1c) return 'В 1С по этой шине делать нечего';
+        var was = card.todo1c;
+        card.todo1c = ''; card.todoT = 0;
+        ppl.c1 = who.name;
+        if (kd === K.W) {
+          if (card.status === S.READY1C) setStatus(card, S.SALE, a, who);
+          else if (card.status === S.UTIL1C) setStatus(card, S.SCRAP, a, who);
+          else if (card.status === S.WO1C) setStatus(card, S.WRITTEN, a, who);
+        }
+        log(card, a, who, was === 'готова' ? 'В 1С обновлено — шина в продаже' + (card.code ? ' (код ' + card.code + ')' : '')
+          : was === 'утиль' ? 'В 1С поставлено «Утиль (реал.)»' : 'Списана в 1С');
+        return '';
       case 'reassign':
         if (!state.people[p.mgr]) return 'Менеджер не найден';
         card.mgr = p.mgr;
@@ -297,8 +419,10 @@ var L = (function () {
     var out = [];
     Object.keys(RULES).forEach(function (t) {
       var r = RULES[t];
-      if (t === 'client' || t === 'create' || t === 'comment') return;
+      if (t === 'client' || t === 'create' || t === 'task' || t === 'comment') return;
       if (!anyRole(p, r.roles)) return;
+      if (r.kinds && r.kinds.indexOf(kindOf(c)) < 0) return;
+      if (t === 'c1') { if (c.todo1c) out.push(t); return; }
       if (isFinal(c)) {
         if (t === 'pay' && c.unpaid) out.push(t);
         if (t === 'edit' && has(p, 'Руководитель')) out.push(t);
@@ -350,7 +474,7 @@ var L = (function () {
     return '';
   }
 
-  return { S: S, FINAL: FINAL, ROLES: ROLES, PAY: PAY, METHODS: METHODS, RULES: RULES, NAMES: NAMES,
+  return { S: S, FINAL: FINAL, K: K, kindOf: kindOf, TODO1C: TODO1C, ROLES: ROLES, PAY: PAY, METHODS: METHODS, RULES: RULES, NAMES: NAMES,
     EDITORS: EDITORS, EDIT_FIELDS: EDIT_FIELDS, HOW: HOW, canShip: canShip,
     has: has, anyRole: anyRole, num: num, sumWorks: sumWorks, discOf: discOf, montSum: montSum, toPay: toPay, paidOk: paidOk,
     isFinal: isFinal, apply: apply, actionsFor: actionsFor, parsePrice: parsePrice, guessGroup: guessGroup };
