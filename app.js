@@ -1,7 +1,9 @@
 // Учёт ремонта шин — телефон (версия 1.3, 11.12.2026). Этап 1: клиентские шины.
 // 1.1: отгрузка менеджером / кладовщиком (самовывоз или ТК, можно без оплаты), кнопка «Исправить данные».
 // 1.3: пуш-уведомления — кнопка «Включить уведомления», нажатие на уведомление открывает шину.
-const APP_VERSION = '1.3.3';
+// 1.4: этап 2 «Склад» — «Задание со склада» (ходовой размер или под клиента) с подсказками артикулов из остатков 1С,
+//      «Не могу найти», вкладка кладовщика «Склад» (обновить / списать в 1С), код состояния 1С при осмотре.
+const APP_VERSION = '1.4';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -134,6 +136,7 @@ const APP_VERSION = '1.3.3';
       if (openLater) { const o = openLater; openLater = null; if (me() && ((o.uid && st.cards[o.uid]) || (o.b && cards().some(c => c.batch === o.b)))) openFrom(o); }
       pushCheck();
       await uploadPhotos();
+      await stockLoad();
     } catch (e) {
       if (e.server) srvErr = e.message; else netErr = e.message;
     } finally {
@@ -161,11 +164,42 @@ const APP_VERSION = '1.3.3';
     if (done) { await kvSet('snap', snap); rebuild(); refresh(); }
   }
 
+  // ---------- остатки 1С для подсказок артикулов (1.4) ----------
+  // Хранятся в телефоне (работают без интернета); скачиваются заново, только когда на сервере новый отчёт.
+  // Строка: [артикул, размер, модель, склад, протектор мм, состояние, заказ клиента]
+  let stock = null;  // { at, rows }
+  const canTask = p => L.anyRole(p, ['Мастер', 'Менеджер', 'Руководитель']);
+  async function stockLoad() {
+    const p = me(), info = snap && snap.stock;
+    if (!p || !canTask(p) || !info || !info.at || (stock && stock.at === info.at)) return;
+    try {
+      const d = await api('stock');
+      if (d && d.rows && d.rows.length) { stock = { at: d.at, rows: d.rows }; stockIdx = null; await kvSet('stock', stock); }
+    } catch (e) {}  // не страшно: подсказки — по старому списку, артикул можно вписать руками
+  }
+  let stockIdx = null;
+  const normSz = s => String(s || '').toLowerCase().replace(/,/g, '.').replace(/\s+/g, '').replace(/[хx×*]/g, 'x');
+  function stockFind(q) {
+    if (!stock || !q) return [];
+    if (!stockIdx) stockIdx = stock.rows.map(r => ({ r: r, a: String(r[0]).toLowerCase(), s: normSz(r[1]), m: String(r[2]).toLowerCase() }));
+    const ql = q.trim().toLowerCase(), qs = normSz(q);
+    if (ql.length < 2) return [];
+    const out = [], seen = new Set();
+    const push = x => { if (!seen.has(x.r[0]) && out.length < 10) { seen.add(x.r[0]); out.push(x.r); } };
+    stockIdx.forEach(x => { if (x.a === ql) push(x); });                       // артикул целиком
+    stockIdx.forEach(x => { if (x.a.indexOf(ql) === 0) push(x); });            // начало артикула
+    stockIdx.forEach(x => { if (qs.length >= 3 && x.s.indexOf(qs) === 0) push(x); });  // размер
+    stockIdx.forEach(x => { if (ql.length >= 3 && (x.a.indexOf(ql) > 0 || x.m.indexOf(ql) >= 0)) push(x); });
+    return out;
+  }
+  // Есть ли уже открытая карточка с этим артикулом (чтобы не дать задание дважды).
+  const artBusy = art => cards().filter(c => c.art && c.art.toLowerCase() === String(art).trim().toLowerCase() && !L.isFinal(c));
+
   // ---------- пуш-уведомления (1.3, концепция п. 9а) ----------
   // Подписка телефона хранится на сервере (лист «Пуш-подписки»); отправляет уведомления remeka-server.
   // Кому приходят уведомления о шинах (концепция п. 9а). Кнопку видят все (1.3.1, просьба владельца 12.12.2026):
   // руководителю и администратору пока приходит только «Проверка».
-  const PUSH_ROLES = ['Менеджер', 'Мастер', 'Шиномонтажник'];
+  const PUSH_ROLES = ['Менеджер', 'Мастер', 'Шиномонтажник', 'Кладовщик'];  // 1.4: кладовщику — его дела (решение 15.12.2026)
   const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const standalone = () => (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
   const pushCan = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
@@ -329,7 +363,7 @@ const APP_VERSION = '1.3.3';
     const t = [];
     if (L.has(p, 'Мастер')) t.push(['ceh', 'Цех']);
     if (L.has(p, 'Менеджер')) { t.push(['dela', 'Мои дела']); t.push(['my', 'Мои шины']); }
-    if (L.has(p, 'Кладовщик')) t.push(['sklad', 'Отгрузка']);
+    if (L.has(p, 'Кладовщик')) t.push(['sklad', 'Склад']);
     if (L.has(p, 'Руководитель')) t.push(['all', 'Все шины']);
     if (L.has(p, 'Администратор')) t.push(['people', 'Люди']);
     if (!t.length) t.push(['none', 'Дела']);
@@ -343,19 +377,26 @@ const APP_VERSION = '1.3.3';
   const analogUrl = size => 'https://t.me/remeka_pomoshnik_bot?start=p_' +
     btoa(unescape(encodeURIComponent(String(size).trim()))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const byNum = (a, b) => (Number(String(a.num).replace(/\D/g, '')) || 1e9) - (Number(String(b.num).replace(/\D/g, '')) || 1e9) || (a.created - b.created);
-  const sortQ = (a, b) => (Number(!!b.wait) - Number(!!a.wait)) || ((a.since || 0) - (b.since || 0));
+  // Очередь цеха (концепция п. 6): «машина ждёт» → клиентские (и под клиента) → склад; внутри — кто дольше ждёт.
+  const isW = c => L.kindOf(c) === L.K.W;
+  const sortQ = (a, b) => (Number(!!b.wait) - Number(!!a.wait)) || (Number(isW(a)) - Number(isW(b))) || ((a.since || 0) - (b.since || 0));
   const STATUSES = Object.keys(S).map(k => S[k]);
   const stCls = s => 'st st' + STATUSES.indexOf(s);
+  const KIND_LBL = { 'склад': 'склад', 'под клиента': 'со склада под клиента' };
 
   function rowHtml(c) {
     const cl = st.clients[c.client] || {};
     const pn = queue.filter(a => a.uid === c.uid).length + pend.filter(x => x.uid === c.uid).length;
+    const kd = L.kindOf(c);
+    const who = kd === L.K.W ? '<span class="kw">🏬 склад · арт. ' + esc(c.art || '—') + '</span>'
+      : '<span class="cl">' + esc(cl.name || '') + '</span>' + (kd === L.K.U ? ' <small class="kw">со склада · арт. ' + esc(c.art || '—') + '</small>' : '');
     return '<div class="row" data-uid="' + esc(c.uid) + '">' +
-      '<div class="r1"><b>' + esc(c.num || 'новая') + '</b> ' + esc(c.size) + ' <span class="cl">' + esc(cl.name || '') + '</span>' +
+      '<div class="r1"><b>' + esc(c.num || 'новая') + '</b> ' + esc(c.size) + ' ' + who +
       (c.batch ? ' <small class="bt">' + esc(c.batchNum || 'партия') + '</small>' : '') + '</div>' +
       '<div class="r2"><span class="' + stCls(c.status) + '">' + esc(c.status) + '</span> · ' + age(c.since) +
       (c.wait && !L.isFinal(c) ? ' · <span class="warn">🚗 машина ждёт</span>' : '') +
       (c.again && c.status === S.AGREE ? ' · <span class="warn">повторно</span>' : '') +
+      (c.todo1c && [S.READY1C, S.UTIL1C, S.WO1C].indexOf(c.status) < 0 ? ' · <span class="warn">📝 1С: ' + esc(L.TODO1C[c.todo1c] || c.todo1c) + '</span>' : '') +
       (c.unpaid ? ' · <span class="warn">не оплачена</span>' : '') +
       (pn ? ' · <span class="pend">⏳ не отправлено</span>' : '') + '</div></div>';
   }
@@ -371,21 +412,28 @@ const APP_VERSION = '1.3.3';
     if (!tabs.some(t => t[0] === tab)) tab = tabs[0][0];
     let h = '<div class="who">' + esc(p.name) + ' <small>' + esc(p.roles.join(', ')) + '</small></div>' + pushTop(p);
     if (tabs.length > 1) h += '<div class="tabs">' + tabs.map(t => '<button data-tab="' + t[0] + '" class="' + (t[0] === tab ? 'on' : '') + '">' + t[1] + '</button>').join('') + '</div>';
-    if (canAccept(p) && tab !== 'people') h += '<button class="btn big" data-accept>＋ Приёмка шины</button>';
+    if (tab !== 'people' && (canAccept(p) || canTask(p))) {
+      h += '<div class="pbtns">' + (canAccept(p) ? '<button class="btn big" data-accept>＋ Приёмка шины</button>' : '') +
+        (canTask(p) ? '<button class="btn big" data-task>＋ Задание со склада</button>' : '') + '</div>';
+    }
     const all = cards();
     let body = '';
     if (tab === 'ceh') {
       const q = s => all.filter(c => c.status === s).sort(sortQ);
-      body = section('Осмотреть', q(S.NEW)) + section('Начать ремонт', q(S.QUEUE)) + section('В ремонте', q(S.REPAIR)) +
+      body = section('Осмотреть', q(S.NEW)) +
+        section('Задания со склада — найти и осмотреть', q(S.TASK), 'Сначала под клиента, потом на склад. Нет на месте — «Не могу найти» в карточке') +
+        section('Начать ремонт', all.filter(c => c.status === S.QUEUE || c.status === S.WQUEUE).sort(sortQ)) + section('В ремонте', q(S.REPAIR)) +
         section('Проверить', q(S.CHECK)) + section('Выдать клиенту', q(S.ISSUE), 'Оплачено или без оплаты');
-      const wait = all.filter(c => [S.AGREE, S.UTIL, S.PAY].indexOf(c.status) >= 0).sort(sortQ);
-      if (wait.length) body += '<details class="more"><summary>Ждут менеджера (' + wait.length + ')</summary>' + wait.map(rowHtml).join('') + '</details>';
+      const wait = all.filter(c => [S.AGREE, S.UTIL, S.PAY, S.LOST, S.DECIDE, S.READY1C, S.UTIL1C, S.WO1C].indexOf(c.status) >= 0).sort(sortQ);
+      if (wait.length) body += '<details class="more"><summary>Ждут менеджера или кладовщика (' + wait.length + ')</summary>' + wait.map(rowHtml).join('') + '</details>';
       if (!body) body = '<div class="empty">Дел нет. Новые шины появятся здесь.</div>';
     } else if (tab === 'dela') {
       const mine = all.filter(c => c.mgr === p.id);
       const q = s => mine.filter(c => c.status === s).sort(sortQ);
-      const nomgr = all.filter(c => !c.mgr && !L.isFinal(c)).sort(sortQ);
+      const nomgr = all.filter(c => !c.mgr && !L.isFinal(c) && !isW(c)).sort(sortQ);
       body = section('Согласовать с клиентом', q(S.AGREE), 'Позвоните клиенту: цена ремонта') +
+        section('Шина не найдена на складе — нашлась или нет?', q(S.LOST), 'Мастер не нашёл шину по заданию. Ответит кладовщик или вы — кто первый') +
+        section('Под клиента: замена или возврат денег', q(S.DECIDE), 'Шины нет на складе или она в утиль — решите с клиентом') +
         section('Утиль — сообщить клиенту', q(S.UTIL), 'Забирает или оставляет (платит за утиль)') +
         section('Готова — сообщить клиенту и отметить оплату', q(S.PAY), 'Можно отгрузить и без оплаты — кнопка в карточке') +
         section('К выдаче — отгрузить клиенту', q(S.ISSUE), 'Самовывоз или отправка в ТК') +
@@ -394,10 +442,15 @@ const APP_VERSION = '1.3.3';
       if (!body) body = '<div class="empty">Дел нет 👍</div>';
     } else if (tab === 'sklad') {
       const q = s => all.filter(c => c.status === s && L.canShip(c)).sort(sortQ);
-      body = section('К выдаче — оплачено или без оплаты', q(S.ISSUE)) +
+      const t1c = what => all.filter(c => c.todo1c === what).sort((a, b) => (a.todoT || 0) - (b.todoT || 0));
+      body = section('Обновить 1С — шина готова к продаже', t1c('готова'), 'Перенесите код состояния из карточки в 1С и нажмите «Обновил в 1С»') +
+        section('Поставить в 1С «Утиль (реал.)»', t1c('утиль')) +
+        section('Списать в 1С — шины нет на складе', t1c('списать')) +
+        section('Шина не найдена — проверьте на складе', all.filter(c => c.status === S.LOST).sort(sortQ), 'Мастер не нашёл. Нашлась — «Нашлась», нет — «Нет на складе»') +
+        section('К выдаче — оплачено или без оплаты', q(S.ISSUE)) +
         section('Готовы, но не оплачены', q(S.PAY), 'Отгрузка без оплаты — только если менеджер разрешил') +
         section('Отгружены без оплаты', all.filter(c => c.unpaid).sort((a, b) => a.since - b.since));
-      if (!body) body = '<div class="empty">Отгружать нечего 👍</div>';
+      if (!body) body = '<div class="empty">Дел нет 👍</div>';
     } else if (tab === 'my') {
       const mine = all.filter(c => c.mgr === p.id);
       const open = mine.filter(c => !L.isFinal(c)).sort((a, b) => (a.since || 0) - (b.since || 0));
@@ -418,19 +471,22 @@ const APP_VERSION = '1.3.3';
   }
 
   // ---------- руководитель: все шины ----------
-  let flt = { st: '', mgr: '', q: '', closed: false };
+  let flt = { st: '', mgr: '', q: '', closed: false, kind: '' };
   function allView(all) {
     const mgrs = Object.keys(st.people).map(k => st.people[k]).filter(x => L.has(x, 'Менеджер'));
-    let list = all.filter(c => flt.closed ? true : !L.isFinal(c));
+    let list = all.filter(c => flt.closed ? true : !L.isFinal(c) || c.todo1c);
     if (flt.st) list = list.filter(c => c.status === flt.st);
     if (flt.mgr) list = list.filter(c => (c.mgr || '-') === flt.mgr);
+    if (flt.kind) list = list.filter(c => flt.kind === 'клиентские' ? !isW(c) : L.kindOf(c) !== L.K.C);
     if (flt.q) {
       const q = flt.q.toLowerCase();
-      list = list.filter(c => ((c.num || '') + ' ' + c.size + ' ' + c.tire + ' ' + (c.serial || '') + ' ' + ((st.clients[c.client] || {}).name || '')).toLowerCase().indexOf(q) >= 0);
+      list = list.filter(c => ((c.num || '') + ' ' + c.size + ' ' + c.tire + ' ' + (c.serial || '') + ' ' + (c.art || '') + ' ' + ((st.clients[c.client] || {}).name || '')).toLowerCase().indexOf(q) >= 0);
     }
     list.sort((a, b) => (a.since || 0) - (b.since || 0));
     return '<div class="flt">' +
-      '<input id="fq" placeholder="Поиск: Р-номер, размер, клиент" value="' + esc(flt.q) + '">' +
+      '<input id="fq" placeholder="Поиск: Р-номер, размер, клиент, артикул" value="' + esc(flt.q) + '">' +
+      '<select id="fkd"><option value="">Клиентские и склад</option>' + ['клиентские', 'со склада'].map(k => '<option value="' + k + '"' + (flt.kind === k ? ' selected' : '') + '>' +
+        (k === 'клиентские' ? 'Клиентские (и под клиента)' : 'Со склада (на склад и под клиента)') + '</option>').join('') + '</select>' +
       '<select id="fst"><option value="">Все статусы</option>' + STATUSES.map(s => '<option value="' + esc(s) + '"' + (flt.st === s ? ' selected' : '') + '>' + esc(s) + '</option>').join('') + '</select>' +
       '<select id="fmgr"><option value="">Все менеджеры</option><option value="-"' + (flt.mgr === '-' ? ' selected' : '') + '>Без менеджера</option>' +
       mgrs.map(x => '<option value="' + esc(x.id) + '"' + (flt.mgr === x.id ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') + '</select>' +
@@ -439,8 +495,8 @@ const APP_VERSION = '1.3.3';
       (list.length ? list.map(rowHtml).join('') : '<div class="empty">Ничего не найдено</div>');
   }
   function bindAllFilters() {
-    const upd = () => { flt = { q: $('fq').value.trim(), st: $('fst').value, mgr: $('fmgr').value, closed: $('fcl').checked }; render(); };
-    $('fst').onchange = upd; $('fmgr').onchange = upd; $('fcl').onchange = upd;
+    const upd = () => { flt = { q: $('fq').value.trim(), st: $('fst').value, mgr: $('fmgr').value, closed: $('fcl').checked, kind: $('fkd').value }; render(); };
+    $('fst').onchange = upd; $('fmgr').onchange = upd; $('fcl').onchange = upd; $('fkd').onchange = upd;
     $('fq').onchange = upd;
   }
 
@@ -454,7 +510,12 @@ const APP_VERSION = '1.3.3';
   function drawPeople(list) {
     const box = $('people');
     if (!box) return;
-    box.innerHTML = '<button class="btn" data-padd>＋ Добавить человека</button>' + list.map(x =>
+    // 1.4: состояние остатков 1С (концепция п. 8: «когда пришли остатки из 1С»; больше 3 ч — тревога).
+    const si = (snap && snap.stock) || {};
+    const old = !si.at || Date.now() - si.at > 3 * 3600000;
+    const stockLine = '<div class="card' + (old ? ' warn' : '') + '">Остатки 1С для подсказок: ' +
+      (si.at ? 'отчёт от ' + dt(si.at) + ', ' + si.n + ' шин' + (old ? ' — ⚠ старше 3 часов: проверьте рассылку 1С и remeka-server' : ' ✅') : '⚠ ещё не приходили') + '</div>';
+    box.innerHTML = stockLine + '<button class="btn" data-padd>＋ Добавить человека</button>' + list.map(x =>
       '<div class="person' + (x.active ? '' : ' off') + '"><div><b>' + esc(x.name) + '</b> ' + (x.active ? '' : '<span class="bad">отключён</span>') +
       '<br><small>' + esc(x.roles.join(', ')) + '</small></div><div class="pbtn">' +
       (x.active ? '<button data-pcopy="' + esc(x.id) + '">Ссылка</button>' : '') +
@@ -511,7 +572,9 @@ const APP_VERSION = '1.3.3';
   const ACT_LABEL = {
     inspect: '🔍 Осмотр', agree: '📞 Согласование с клиентом', util: '📞 Утиль — решение клиента', start: '🔧 Начать ремонт',
     hidden: '⚠ Скрытое повреждение', done: '✅ Ремонт закончен', check: '🔎 Проверка', pay: '💳 Отметить оплату',
-    issue: '📦 Выдать / отгрузить', reassign: '👤 Передать другому менеджеру', edit: '✏ Исправить данные'
+    issue: '📦 Выдать / отгрузить', reassign: '👤 Передать другому менеджеру', edit: '✏ Исправить данные',
+    lost: '❓ Не могу найти на складе', found: '✅ Нашлась', nostock: '❌ Нет на складе', decide: '📞 Замена или возврат денег',
+    c1: '📝 Обновил в 1С'
   };
   const thumb = id => 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(id) + '&sz=w400';
   function photosOf(c, kind) {
@@ -543,44 +606,52 @@ const APP_VERSION = '1.3.3';
     const acts = L.actionsFor(p, c);
     const pp = c.people || {};
     const tel = cl.phone ? '<a href="tel:' + esc(cl.phone.replace(/[^\d+]/g, '')) + '">' + esc(cl.phone) + '</a>' : '';
+    const kd = L.kindOf(c);
     let h = '<div class="top"><button class="back" data-back>‹ Назад</button><h2>' + esc(c.num || 'Новая шина') + ' · ' + esc(c.size) + '</h2></div>';
     if (!c.num) h += '<div class="hint">Номер Р-… появится, когда карточка дойдёт до сервера.</div>';
     h += '<div class="card"><div class="' + stCls(c.status) + ' stbig">' + esc(c.status) + '</div>' +
       '<div class="muted">' + age(c.since) + ' на этапе · ' + esc(c.statusBy || '') + ', ' + dt(c.since) + '</div>' +
       (c.wait && !L.isFinal(c) ? '<div class="warn">🚗 Машина ждёт — в первую очередь</div>' : '') +
       (c.again && c.status === S.AGREE ? '<div class="warn">Повторное согласование: скрытое повреждение</div>' : '') +
+      (c.todo1c ? '<div class="warn">📝 Кладовщику в 1С: ' + esc(L.TODO1C[c.todo1c] || c.todo1c) + ' (арт. ' + esc(c.art || '—') + ')</div>' : '') +
       '<dl>' +
-      '<dt>Клиент</dt><dd>' + esc(cl.name || '—') + (tel ? '<br>' + tel : '') + '</dd>' +
-      '<dt>Менеджер</dt><dd>' + esc(mg ? mg.name : 'не выбран') + '</dd>' +
+      (kd !== L.K.C ? '<dt>Откуда</dt><dd><b>' + (kd === L.K.W ? 'На склад' : 'Со склада под клиента') + '</b>' +
+        '<br>Артикул <b>' + esc(c.art || '—') + '</b>' + (c.store ? ' · ' + esc(c.store) : '') + (c.depth ? ' · протектор ' + esc(c.depth) + ' мм' : '') +
+        (c.code0 ? '<br>В 1С было: ' + esc(c.code0) : '') + '</dd>' : '') +
+      (kd !== L.K.C && c.code ? '<dt>Что сделано</dt><dd><b>' + esc(c.code) + '</b></dd>' : '') +
+      (kd !== L.K.W ? '<dt>Клиент</dt><dd>' + esc(cl.name || '—') + (tel ? '<br>' + tel : '') + '</dd>' : '') +
+      (kd !== L.K.W || mg ? '<dt>Менеджер</dt><dd>' + esc(mg ? mg.name : 'не выбран') + '</dd>' : '') +
       '<dt>Шина</dt><dd>' + esc([c.size, c.tire].filter(Boolean).join(' · ')) + (c.serial ? '<br>Сер. № ' + esc(c.serial) : '') + '</dd>' +
-      '<dt>Группа прайса</dt><dd>' + esc(c.group || '—') + '</dd>' +
+      (kd === L.K.C ? '<dt>Группа прайса</dt><dd>' + esc(c.group || '—') + '</dd>' : '') +
       (c.disk ? '<dt>На диске</dt><dd>да</dd>' : '') +
       (c.approx ? '<dt>Примерная цена</dt><dd>' + esc(c.approx) + '</dd>' : '') +
       (c.note ? '<dt>Заметка</dt><dd class="notr">' + esc(c.note) + '</dd>' : '') +
-      '<dt>К оплате</dt><dd><b>' + rub(L.toPay(c)) + '</b> · ' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + '</dd>' +
+      (kd === L.K.U ? '<dt>Оплата шины</dt><dd>' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + '</dd>' : '') +
+      (kd === L.K.C ? '<dt>К оплате</dt><dd><b>' + rub(L.toPay(c)) + '</b> · ' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + '</dd>' : '') +
       (c.outcome ? '<dt>Итог</dt><dd>' + esc(c.outcome) + '</dd>' : '') +
       (c.ship ? '<dt>Отгрузка</dt><dd>' + esc(c.ship) + (pp.issued ? ' · ' + esc(pp.issued) : '') + '</dd>' : '') +
-      '</dl>' + (c.unpaid ? '<div class="warn">⚠ Отгружена без оплаты — долг ' + rub(L.toPay(c)) + '</div>' : '') +
+      '</dl>' + (c.unpaid ? '<div class="warn">⚠ Отгружена без оплаты' + (kd === L.K.C ? ' — долг ' + rub(L.toPay(c)) : '') + '</div>' : '') +
       worksTable(c) + photoStrip(c, 'до') + photoStrip(c, 'после') + '</div>';
     const main = acts.filter(t => t !== 'edit');
     if (main.length) h += '<div class="acts">' + main.map(t => '<button class="btn big" data-act="' + t + '">' + ACT_LABEL[t] + '</button>').join('') + '</div>';
     else if (!L.isFinal(c)) h += '<div class="hint">Сейчас шаг за другим человеком.</div>';
     const small = [];
     if (acts.indexOf('edit') >= 0) small.push('<button class="btn" data-act="edit">' + ACT_LABEL.edit + '</button>');
-    if (canOrder(p)) small.push('<button class="btn" data-order="' + esc(c.uid) + '">📄 Заказ-наряд PDF</button>');
+    if (canOrder(p) && kd === L.K.C) small.push('<button class="btn" data-order="' + esc(c.uid) + '">📄 Заказ-наряд PDF</button>');
+    if (kd !== L.K.C && !L.isFinal(c)) small.push('<button class="btn" data-pic="' + esc(c.uid) + '">🖼 Картинка для мастера</button>');
     if (canAnalog(p) && c.size) small.push('<a class="btn" href="' + esc(analogUrl(c.size)) + '" target="_blank" rel="noopener">🔎 Подобрать аналог со склада</a>');
     if (small.length) h += '<div class="acts">' + small.join('') + '</div>';
     if (c.batch) {
       const sib = cards().filter(x => x.batch === c.batch).sort(byNum);
       h += '<div class="card"><div class="lbl">Партия ' + esc(c.batchNum || '(номер после отправки)') + ' · ' + shin(sib.length) + '</div>' +
         sib.filter(x => x.uid !== c.uid).map(rowHtml).join('') +
-        '<button class="btn" data-batch="' + esc(c.batch) + '">📦 Вся партия: согласование, оплата, отгрузка</button></div>';
+        '<button class="btn" data-batch="' + esc(c.batch) + '">' + (kd === L.K.W ? '📦 Вся партия' : '📦 Вся партия: согласование, оплата, отгрузка') + '</button></div>';
     }
     h += '<div class="card"><div class="lbl">История</div><ul class="hist notr">' + (c.hist || []).slice().reverse().map(x =>
       '<li><span>' + dt(x.t) + '</span> <b>' + esc(x.by) + '</b>: ' + esc(x.what) + '</li>').join('') + '</ul>' +
       '<div class="cm"><input id="cmt" placeholder="Комментарий"><button class="btn" data-cmt>Добавить</button></div>' +
-      '<div class="muted small">Принял: ' + esc(pp.accepted || '—') + ' · Осмотр: ' + esc(pp.inspected || '—') + ' · Ремонт: ' + esc(pp.repaired || '—') +
-      ' · Проверка: ' + esc(pp.checked || '—') + ' · Выдал: ' + esc(pp.issued || '—') + '</div></div>';
+      '<div class="muted small">' + (kd === L.K.C ? 'Принял: ' : 'Задание дал: ') + esc(pp.accepted || '—') + ' · Осмотр: ' + esc(pp.inspected || '—') + ' · Ремонт: ' + esc(pp.repaired || '—') +
+      ' · Проверка: ' + esc(pp.checked || '—') + (kd === L.K.W ? ' · 1С: ' + esc(pp.c1 || '—') : ' · Выдал: ' + esc(pp.issued || '—')) + '</div></div>';
     m.innerHTML = h;
   }
 
@@ -845,8 +916,30 @@ const APP_VERSION = '1.3.3';
     });
   }
 
+  // ---------- код состояния для 1С (1.4): кнопки частых кодов + поле, решение владельца 15.12.2026 ----------
+  // Формат 1С: «1р-бок», «1р,1к-бок», «хим», «нарезка», «подкова», «-» (без ремонтов). Кнопка дописывает код через запятую.
+  const CODES = ['1р-бок', '2р-бок', '1р-бег', '2р-бег', '1р-плечо', '1к-бок', '1к-бег', 'хим', 'нарезка', 'подкова', '-'];
+  // Старое значение из 1С подставляем в поле, только если это код («1р-бок», «-», «хим»…), а не слово вроде «Проверка».
+  const codeInit = c => c.code || (/^\s*(-\s*$|\d+\s*[ркх]|хим|нарез|подков)/i.test(c.code0 || '') ? c.code0 : '');
+  function codeBox(box, init, was, title) {
+    box.innerHTML = '<label>' + esc(title || 'Что сделано') + '<input class="cd notr" autocomplete="off" value="' + esc(init || '') + '" placeholder="например 1р-бок"></label>' +
+      (was ? '<div class="hint">В 1С было: <b class="notr">' + esc(was) + '</b></div>' : '') +
+      '<div class="chips">' + CODES.map(k => '<button class="chip notr" data-code="' + esc(k) + '">' + esc(k === '-' ? '− без ремонтов' : k) + '</button>').join('') +
+      '<button class="chip" data-code="">✕ очистить</button></div>';
+    const inp = box.querySelector('.cd');
+    box.onclick = e => {
+      const b = e.target.closest('[data-code]');
+      if (!b) return;
+      e.preventDefault();
+      const k = b.dataset.code, v = inp.value.trim();
+      inp.value = !k ? '' : k === '-' || !v || v === '-' ? k : v + ', ' + k;
+    };
+    return () => inp.value.trim();
+  }
+
   // ---------- формы шагов ----------
   function formInspect(c) {
+    if (L.kindOf(c) !== L.K.C) return formInspectStock(c);
     openForm('Осмотр · ' + (c.num || c.size), f => {
       f.innerHTML = '<div class="seg"><label><input type="radio" name="dec" value="ремонт" checked> Ремонт возможен</label>' +
         '<label><input type="radio" name="dec" value="утиль"> Утиль</label></div>' +
@@ -865,9 +958,45 @@ const APP_VERSION = '1.3.3';
       };
     });
   }
+  // Осмотр шины со склада: без согласования. Склад — мастер решает сам: ремонт / годна без ремонта / утиль, и пишет код 1С.
+  function formInspectStock(c) {
+    const w = L.kindOf(c) === L.K.W;
+    openForm('Осмотр со склада · ' + (c.num || c.size), f => {
+      const d0 = 'ремонт';
+      const opt = (v, t) => '<label><input type="radio" name="dec" value="' + v + '"' + (v === d0 ? ' checked' : '') + '> ' + t + '</label>';
+      f.innerHTML = '<div class="card">Артикул <b>' + esc(c.art || '—') + '</b> · ' + esc([c.size, c.tire].filter(Boolean).join(' · ')) +
+        (w ? '' : '<br>Под клиента: <b>' + esc((st.clients[c.client] || {}).name || '') + '</b>') + '</div>' +
+        '<div class="seg">' + opt('ремонт', 'Нужен ремонт') + opt('годна', 'Годна без ремонта') + opt('утиль', 'Утиль') + '</div>' +
+        '<div class="hint" id="dh"></div><div id="cb"></div>' +
+        '<label>Заметка (что нашли)<textarea id="nt" rows="2"></textarea></label><button class="btn big" id="save">Сохранить осмотр</button>';
+      // 1.4: у шин со склада работ с ценами нет — только «Что сделано» кодом 1С (решение владельца 15.12).
+      const code = codeBox($('cb'), codeInit(c), c.code0, 'Что сделать (код для 1С)');
+      const hints = {
+        'ремонт': 'Отметьте кнопками, что нужно сделать — согласование не нужно, шина встанет в очередь на ремонт. После ремонта на проверке можно поправить.',
+        'годна': w ? 'Шина уйдёт кладовщику: обновить в 1С и в продажу.' : 'Ремонт не нужен — шина сразу готова к выдаче клиенту.',
+        'утиль': w ? 'Кладовщик поставит в 1С «Утиль (реал.)».' : 'Менеджер решит с клиентом: замена или возврат денег; кладовщик поставит «Утиль (реал.)».'
+      };
+      const upd = () => {
+        const v = f.querySelector('input[name=dec]:checked').value;
+        $('dh').textContent = hints[v];
+        $('cb').hidden = v === 'утиль';
+        $('cb').querySelector('label').firstChild.textContent = v === 'ремонт' ? 'Что сделать (код для 1С)' : 'Что сделано (код для 1С)';
+      };
+      f.querySelectorAll('input[name=dec]').forEach(r => r.onchange = upd);
+      upd();
+      $('save').onclick = () => {
+        const dec = f.querySelector('input[name=dec]:checked').value;
+        if (dec === 'ремонт' && (!code() || code() === '-')) return alert('Отметьте кнопками, что нужно сделать');
+        if (dec === 'годна' && !code()) return alert('Отметьте, что сделано (или нажмите «− без ремонтов»)');
+        const p = { decision: dec, note: $('nt').value.trim() };
+        if (dec !== 'утиль') p.code = code();
+        submitForm('inspect', c.uid, p);
+      };
+    });
+  }
   function formHidden(c) {
     openForm('Скрытое повреждение · ' + (c.num || ''), f => {
-      f.innerHTML = '<div class="hint">Добавьте новые работы. Шина уйдёт менеджеру на повторное согласование.</div><div id="we"></div>' +
+      f.innerHTML = '<div class="hint">' + (L.kindOf(c) === L.K.C ? 'Добавьте новые работы. Шина уйдёт менеджеру на повторное согласование.' : 'Добавьте новые работы. Шина со склада — согласование не нужно, ремонт продолжается.') + '</div><div id="we"></div>' +
         '<label>Что нашли<textarea id="nt" rows="2"></textarea></label><button class="btn big" id="save">Отправить на согласование</button>';
       const ed = worksEditor($('we'), c.group, [], { noDisc: true });
       $('save').onclick = () => {
@@ -929,10 +1058,17 @@ const APP_VERSION = '1.3.3';
   }
   function formCheck(c) {
     openForm('Проверка · ' + (c.num || ''), f => {
-      f.innerHTML = photoStrip(c, 'после') + '<button class="btn big ok" id="ok">✅ Проверка пройдена</button>' +
+      const w = L.kindOf(c) !== L.K.C;  // склад и под клиента: «Что сделано» кодом 1С
+      f.innerHTML = photoStrip(c, 'после') + (w ? '<div class="hint">Шина со склада: проверьте «Что сделано» — кладовщик перенесёт в 1С как есть.</div><div id="cb"></div>' : '') +
+        '<button class="btn big ok" id="ok">✅ Проверка пройдена</button>' +
         '<button class="btn big no" id="bad">↩ Не прошла — обратно в ремонт</button>' +
         '<div id="badbox" hidden class="card"><label>Что не так<textarea id="nt" rows="2"></textarea></label><button class="btn big" id="badok">Вернуть в ремонт</button></div>';
-      $('ok').onclick = () => submitForm('check', c.uid, { ok: true });
+      const code = w ? codeBox($('cb'), codeInit(c), c.code0) : null;
+      $('ok').onclick = () => {
+        if (!w) return submitForm('check', c.uid, { ok: true });
+        if (!code()) return alert('Отметьте, что сделано');
+        submitForm('check', c.uid, { ok: true, code: code() });
+      };
       $('bad').onclick = () => { $('badbox').hidden = false; };
       $('badok').onclick = () => submitForm('check', c.uid, { ok: false, note: $('nt').value.trim() });
     });
@@ -942,8 +1078,9 @@ const APP_VERSION = '1.3.3';
     const c = cs[0], many = cs.length > 1;
     const pay0 = many ? 'оплачено' : c.pay, mt0 = many ? '' : c.method;
     openForm('Оплата · ' + (many ? shin(cs.length) : (c.num || '')), f => {
-      f.innerHTML = clientLine(c) + '<div class="card">К оплате: <b>' + rub(cs.reduce((s, x) => s + L.toPay(x), 0)) + '</b>' +
-        (many ? '<br><small>' + cs.map(x => esc(x.num || x.size) + ' — ' + rub(L.toPay(x))).join(', ') + '</small>' : '') + '</div><div class="lbl">Отметка</div>' +
+      const stk = L.kindOf(c) !== L.K.C;  // шина со склада под клиента: сумма — в 1С, здесь только отметка
+      f.innerHTML = clientLine(c) + (stk ? '<div class="card">Шина со склада — отметьте оплату шины (сумма — в 1С)' : '<div class="card">К оплате: <b>' + rub(cs.reduce((s, x) => s + L.toPay(x), 0)) + '</b>') +
+        (many && !stk ? '<br><small>' + cs.map(x => esc(x.num || x.size) + ' — ' + rub(L.toPay(x))).join(', ') + '</small>' : '') + '</div><div class="lbl">Отметка</div>' +
         L.PAY.map(x => '<label class="chk"><input type="radio" name="pay" value="' + esc(x) + '"' + (pay0 === x ? ' checked' : '') + '> ' + esc(x) + '</label>').join('') +
         '<div class="lbl">Способ (если оплачено)</div>' +
         '<label class="chk"><input type="radio" name="mt" value=""' + (!mt0 ? ' checked' : '') + '> не указан</label>' +
@@ -977,18 +1114,20 @@ const APP_VERSION = '1.3.3';
     const sum = arr => arr.reduce((s, c) => s + L.toPay(c), 0);
     const cnt = {};
     list.forEach(c => { cnt[c.status] = (cnt[c.status] || 0) + 1; });
-    h += clientLine(list[0]) + '<div class="hint">' + shin(list.length) + ': ' + Object.keys(cnt).map(s => s + ' — ' + cnt[s]).join(', ') + '</div>' +
-      '<div class="hint">Снимите галочку с шины, если действие её не касается. Отмечено: ' + chosen.length + ' · сумма ' + rub(sum(chosen)) + '</div>' +
+    const wb = L.kindOf(list[0]) !== L.K.C;  // 1.4: партия шин со склада — без сумм и заказ-наряда
+    h += (isW(list[0]) ? '<div class="card">🏬 На склад</div>' : clientLine(list[0])) + '<div class="hint">' + shin(list.length) + ': ' + Object.keys(cnt).map(s => s + ' — ' + cnt[s]).join(', ') + '</div>' +
+      '<div class="hint">Снимите галочку с шины, если действие её не касается. Отмечено: ' + chosen.length + (wb ? '' : ' · сумма ' + rub(sum(chosen))) + '</div>' +
       '<label class="chk"><input type="checkbox" data-ball' + (chosen.length === list.length ? ' checked' : '') + '> выбрать все</label>' +
       list.map(c => '<div class="brow"><input type="checkbox" data-bsel="' + esc(c.uid) + '"' + (sel.has(c.uid) ? ' checked' : '') + '>' + rowHtml(c) +
-        '<div class="bsum">' + rub(L.toPay(c)) + '</div></div>').join('');
+        (wb ? '' : '<div class="bsum">' + rub(L.toPay(c)) + '</div>') + '</div>').join('');
     const btn = (t, label, arr, extra) => arr.length ? '<button class="btn big" data-bact="' + t + '">' + label + ' — ' + shin(arr.length) + (extra || '') + '</button>' : '';
     const ag = can('agree'), pa = can('pay'), is = can('issue');
     h += '<div class="acts">' +
       btn('agree', '✅ Клиент согласен', ag, ' на ' + rub(sum(ag))) +
-      btn('pay', '💳 Отметить оплату', pa, ' на ' + rub(sum(pa))) +
+      btn('pay', '💳 Отметить оплату', pa, wb ? '' : ' на ' + rub(sum(pa))) +
       btn('issue', '📦 Выдать / отгрузить', is) +
-      (canOrder(p) && chosen.length ? '<button class="btn" data-bact="order">📄 Заказ-наряд PDF — ' + shin(chosen.length) + '</button>' : '') +
+      (canOrder(p) && chosen.length && !wb ? '<button class="btn" data-bact="order">📄 Заказ-наряд PDF — ' + shin(chosen.length) + '</button>' : '') +
+      (wb && chosen.length ? '<button class="btn" data-bact="pic">🖼 Картинка для мастера — ' + shin(chosen.length) + '</button>' : '') +
       '</div>';
     if (ag.length) h += '<div class="hint">Отказ клиента от ремонта — в карточке конкретной шины.</div>';
     m.innerHTML = h;
@@ -1005,6 +1144,7 @@ const APP_VERSION = '1.3.3';
       } else if (t === 'pay') formPay(pa);
       else if (t === 'issue') formIssue(is);
       else if (t === 'order') makeOrder(chosen);
+      else if (t === 'pic') picView(chosen);
     });
   }
 
@@ -1041,6 +1181,58 @@ const APP_VERSION = '1.3.3';
     });
   }
 
+  // ---------- 1.4: картинка для мастера — какие шины найти на складе (решение владельца 15.12: без фото) ----------
+  // JPEG рисует сам телефон (работает и без интернета). «Поделиться» — отдельной кнопкой по свежему нажатию (урок 1.1.1).
+  function picBlob(list) {
+    const W = 1080, PAD = 48, HEAD = 150, ROW = 190;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = HEAD + ROW * list.length + 70;
+    const g = cv.getContext('2d');
+    const font = (px, b) => (b ? 'bold ' : '') + px + 'px Arial, "Helvetica Neue", sans-serif';
+    const fit = (txt, px, b, maxW) => { let s = px; g.font = font(s, b); while (s > 24 && g.measureText(txt).width > maxW) { s -= 2; g.font = font(s, b); } return s; };
+    g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+    g.fillStyle = '#16a34a'; g.fillRect(0, 0, W, HEAD - 30);
+    g.fillStyle = '#fff'; g.textBaseline = 'middle';
+    const c0 = list[0];
+    const head = 'Найти на складе' + (list.length > 1 ? ' · ' + list.length + ' шт' : '');
+    const num = (list.length === 1 ? c0.num : c0.batchNum) || '';
+    g.font = font(54, true); g.fillText(head, PAD, (HEAD - 30) / 2);
+    if (num) { g.font = font(40, false); const w = g.measureText(num).width; g.fillText(num, W - PAD - w, (HEAD - 30) / 2); }
+    list.forEach((c, i) => {
+      const y = HEAD + i * ROW;
+      if (i) { g.fillStyle = '#d4d4d4'; g.fillRect(PAD, y - 2, W - 2 * PAD, 3); }
+      g.fillStyle = '#111';
+      const art = 'Арт. ' + (c.art || '—');
+      fit(art, 76, true, W - 2 * PAD); g.fillText(art, PAD, y + 62);
+      g.fillStyle = '#333';
+      const line = [c.size, c.tire].filter(Boolean).join(' · ') || '—';
+      fit(line, 46, false, W - 2 * PAD); g.fillText(line, PAD, y + 140);
+    });
+    g.fillStyle = '#888'; g.font = font(30, false);
+    g.fillText('РЕМЭКА · ' + new Date().toLocaleDateString('ru-RU'), PAD, cv.height - 40);
+    return new Promise(res => cv.toBlob(res, 'image/jpeg', 0.9));
+  }
+  async function picView(list) {
+    list = list.filter(Boolean).sort(byNum);
+    if (!list.length) return;
+    const blob = await picBlob(list);
+    if (!blob) return alert('Не получилось нарисовать картинку');
+    const name = 'Найти на складе ' + ((list.length === 1 ? list[0].num : list[0].batchNum) || '') + '.jpg';
+    const file = new File([blob], name.replace(/\s+\.jpg$/, '.jpg'), { type: 'image/jpeg' });
+    const url = URL.createObjectURL(blob);
+    openForm('Картинка для мастера', f => {
+      const canFile = navigator.canShare && navigator.canShare({ files: [file] });
+      f.innerHTML = '<img src="' + url + '" alt="" style="width:100%;border:1px solid #ddd;border-radius:8px">' +
+        (canFile ? '<button class="btn big ok" id="psh">📤 Поделиться</button>' : '') +
+        '<a class="btn big" id="pdl" href="' + url + '" download="' + esc(file.name) + '">💾 Сохранить картинку</a>' +
+        '<div class="hint">Отправьте картинку мастеру в WhatsApp, Telegram или MAX.</div>';
+      if ($('psh')) $('psh').onclick = async () => {
+        try { await navigator.share({ files: [file], title: file.name }); }
+        catch (e) { if (!e || e.name !== 'AbortError') alert('Не получилось отправить: ' + (e && e.message)); }
+      };
+    });
+  }
+
   // ---------- выдача / отгрузка (мастер, менеджер, кладовщик, руководитель) ----------
   function formIssue(cs) {
     if (!Array.isArray(cs)) cs = [cs];
@@ -1049,10 +1241,8 @@ const APP_VERSION = '1.3.3';
       const unpaid = cs.filter(x => !L.paidOk(x));
       const paid = !unpaid.length;
       f.innerHTML = clientLine(c) +
-        cs.map(x => '<div class="card"><b>' + esc(x.num || '') + '</b> ' + esc([x.size, x.tire].filter(Boolean).join(' · ')) + '<br>К оплате: <b>' + rub(L.toPay(x)) + '</b> · ' + esc(x.pay) + '</div>').join('') +
-        (paid ? '' : '<div class="warn">⚠ Не оплачено: ' + shin(unpaid.length) + ' на ' + rub(unpaid.reduce((s, x) => s + L.toPay(x), 0)) + '. Отгрузка без оплаты будет отмечена в карточке, долг останется за клиентом.</div>' +
-          '<label class="chk"><input type="checkbox" id="nopay"> Отгружаю без оплаты — согласовано с менеджером / руководителем</label>') +
-        (paid ? '' : '<div class="warn">⚠ Шина не оплачена. Отгрузка без оплаты будет отмечена в карточке, долг останется за клиентом.</div>' +
+        cs.map(x => '<div class="card"><b>' + esc(x.num || '') + '</b> ' + esc([x.size, x.tire].filter(Boolean).join(' · ')) + (L.kindOf(x) === L.K.C ? '<br>К оплате: <b>' + rub(L.toPay(x)) + '</b> · ' : '<br>Оплата шины: ') + esc(x.pay) + '</div>').join('') +
+        (paid ? '' : '<div class="warn">⚠ Не оплачено: ' + shin(unpaid.length) + (L.kindOf(c) !== L.K.C ? '' : ' на ' + rub(unpaid.reduce((s, x) => s + L.toPay(x), 0))) + '. Отгрузка без оплаты будет отмечена в карточке, долг останется за клиентом.</div>' +
           '<label class="chk"><input type="checkbox" id="nopay"> Отгружаю без оплаты — согласовано с менеджером / руководителем</label>') +
         '<div class="lbl">Как отгружаем</div>' +
         '<div class="seg"><label><input type="radio" name="how" value="самовывоз" checked> Самовывоз (клиент забрал)</label>' +
@@ -1078,18 +1268,21 @@ const APP_VERSION = '1.3.3';
       const P = snap.price || { groups: [] };
       const cl0 = st.clients[c.client] || {};
       let client = cl0;
-      const showWorks = (c.works || []).length || c.status !== S.NEW;
+      const showWorks = L.kindOf(c) === L.K.C && ((c.works || []).length || c.status !== S.NEW);
       const groups = P.groups.indexOf(c.group) >= 0 || !c.group ? P.groups : [c.group].concat(P.groups);
+      const kd = L.kindOf(c);
       f.innerHTML = '<div class="hint">Исправьте то, что занесли с ошибкой. В истории шины запишется «было → стало» и кто исправил.</div>' +
         (L.isFinal(c) ? '<div class="warn">Шина уже закрыта («' + esc(c.status) + '») — исправляет руководитель.</div>' : '') +
-        '<div class="lbl">Клиент</div><div id="csel"></div>' +
+        '<div' + (kd === L.K.W ? ' hidden' : '') + '><div class="lbl">Клиент</div><div id="csel"></div>' +
         '<div id="cfind" hidden><input id="cq" placeholder="Название или телефон клиента" autocomplete="off"><div id="cres"></div></div>' +
         '<details class="more"><summary>Ошибка в названии или телефоне клиента</summary><div class="card">' +
         '<div class="hint">Исправится у этого клиента во всех его шинах.</div>' +
         '<label>Название / имя<input id="cn" value="' + esc(cl0.name || '') + '"></label>' +
-        '<label>Телефон<input id="cp" type="tel" value="' + esc(cl0.phone || '') + '"></label></div></details>' +
+        '<label>Телефон<input id="cp" type="tel" value="' + esc(cl0.phone || '') + '"></label></div></details></div>' +
+        (kd !== L.K.C ? '<label>Артикул<input id="ar" class="notr" value="' + esc(c.art || '') + '"></label>' : '') +
+        (kd !== L.K.C ? '<label>Что сделано (код 1С)<input id="cd" class="notr" value="' + esc(c.code || '') + '"></label>' : '') +
         '<label>Размер<input id="sz" list="dlsz" autocomplete="off" value="' + esc(c.size) + '"></label>' + dl('dlsz', SPR.size) +
-        '<label>Группа прайса<select id="gr"><option value="">— выберите —</option>' + groups.map(g => '<option value="' + esc(g) + '"' + (g === c.group ? ' selected' : '') + '>' + esc(g) + '</option>').join('') + '</select></label>' +
+        '<label' + (kd !== L.K.C ? ' hidden' : '') + '>Группа прайса<select id="gr"><option value="">— выберите —</option>' + groups.map(g => '<option value="' + esc(g) + '"' + (g === c.group ? ' selected' : '') + '>' + esc(g) + '</option>').join('') + '</select></label>' +
         '<label>Шина: бренд, модель<input id="tr" list="dlbr" autocomplete="off" value="' + esc(c.tire) + '"></label>' + dl('dlbr', SPR.brand) +
         '<label>Серийный номер<input id="sn" value="' + esc(c.serial) + '"></label>' +
         '<label class="chk"><input type="checkbox" id="dk"' + (c.disk ? ' checked' : '') + '> На диске</label>' +
@@ -1100,7 +1293,7 @@ const APP_VERSION = '1.3.3';
         (c.toPay != null ? '<label>Сумма к оплате, ₽<input id="tp" inputmode="numeric" value="' + esc(L.num(c.toPay)) + '"></label>' : '') +
         '<label>Что исправили и почему (необязательно)<input id="why"></label>' +
         '<button class="btn big" id="save">Сохранить исправления</button>';
-      const ed = showWorks ? worksEditor($('we'), c.group, c.works, { editAll: true, disc: c.disc }) : null;
+      const ed = showWorks ? worksEditor($('we'), c.group, c.works, { editAll: true, disc: c.disc, noDisc: kd !== L.K.C }) : null;
       const allClients = () => Object.keys(st.clients).map(k => st.clients[k]);
       function showSel() {
         $('csel').innerHTML = '<div class="card sel"><b>' + esc(client.name || '—') + '</b> ' + esc(client.phone || '') +
@@ -1121,6 +1314,8 @@ const APP_VERSION = '1.3.3';
         const p = {};
         const now = { size: $('sz').value.trim(), group: $('gr').value, tire: $('tr').value.trim(), serial: $('sn').value.trim(),
           disk: $('dk').checked, wait: $('wt').checked, approx: $('ap').value.trim(), note: $('nt').value.trim() };
+        if ($('ar')) { if (!$('ar').value.trim()) return alert('Артикул не может быть пустым'); now.art = $('ar').value.trim(); }
+        if ($('cd')) now.code = $('cd').value.trim();
         Object.keys(now).forEach(k => {
           const old = (k === 'disk' || k === 'wait') ? !!c[k] : String(c[k] == null ? '' : c[k]).trim();
           if (now[k] !== old) p[k] = now[k];
@@ -1149,10 +1344,170 @@ const APP_VERSION = '1.3.3';
     });
   }
 
+  // ---------- задание со склада (1.4) ----------
+  // Ходовой размер (менеджер, руководитель, мастер сам) или шина под клиента (менеджер, руководитель).
+  // pre — заполнить заранее (замена для клиента: { kind, client, pay }).
+  function formTask(pre) {
+    pre = pre || {};
+    openForm(pre.client ? 'Замена — новое задание под клиента' : 'Задание со склада', f => {
+      const p = me();
+      const P = snap.price || { groups: [] };
+      const canU = L.anyRole(p, ['Менеджер', 'Руководитель']);
+      let kind = pre.kind === L.K.U && canU ? L.K.U : L.K.W;
+      let client = pre.client ? st.clients[pre.client] || null : null;
+      const si = (snap && snap.stock) || {};
+      f.innerHTML =
+        (canU ? '<div class="seg"><label><input type="radio" name="kind" value="склад"' + (kind === L.K.W ? ' checked' : '') + '> На склад</label>' +
+          '<label><input type="radio" name="kind" value="под клиента"' + (kind === L.K.U ? ' checked' : '') + '> Под клиента (продана)</label></div>' : '') +
+        '<div id="ubox"><div class="lbl">Клиент</div><div id="csel"></div>' +
+        '<div id="cfind"><input id="cq" placeholder="Название или телефон клиента" autocomplete="off"><div id="cres"></div>' +
+        '<div class="hint">Нового клиента заводят через «Приёмку шины»; здесь — только из уже известных.</div></div>' +
+        '<div class="lbl">Оплата</div>' + ['оплачено', 'предоплата', 'не оплачено'].map(x => '<label class="chk"><input type="radio" name="pay" value="' + x + '"' +
+          ((pre.pay || 'оплачено') === x ? ' checked' : '') + '> ' + x + '</label>').join('') + '</div>' +
+        '<div class="hint">' + (stock ? 'Подсказки — остатки 1С' + (si.at ? ' от ' + dt(stock.at) : '') + '. Начните вводить артикул или размер. Можно вписать и артикул, которого нет в списке.'
+          : 'Списка остатков 1С в телефоне пока нет (нужен интернет один раз) — впишите артикул и размер руками.') + '</div>' +
+        dl('dlsz', SPR.size) + dl('dlbr', SPR.brand) +
+        '<div id="tires"></div><button class="btn" id="addart">＋ Ещё артикул (будет партия)</button>' +
+        '<label>Заметка для мастера<textarea id="nt" rows="2"></textarea></label>' +
+        '<button class="btn big" id="save">Дать задание</button>';
+      const tires = [];
+      function renum() {
+        tires.forEach((t, i) => { t.q('.tno').textContent = tires.length > 1 ? 'Шина ' + (i + 1) + ' из ' + tires.length : 'Шина'; t.q('.tdel').hidden = tires.length < 2; });
+        $('save').textContent = tires.length > 1 ? 'Дать задание — ' + shin(tires.length) + ' (партия)' : 'Дать задание';
+      }
+      function addTire() {
+        const box = document.createElement('div');
+        box.className = 'card tire';
+        box.innerHTML = '<div class="thead"><b class="tno"></b><button class="link tdel">убрать</button></div>' +
+          '<label>Артикул<input class="ar notr" autocomplete="off" placeholder="артикул или размер"></label><div class="sug"></div><div class="arw"></div>' +
+          '<label>Размер<input class="sz" list="dlsz" autocomplete="off"></label>' +
+          '<label>Шина: бренд, модель<input class="tr" list="dlbr" autocomplete="off"></label>';
+        $('tires').appendChild(box);
+        const t = { box: box, q: s => box.querySelector(s), extra: {} };
+        const busyNote = () => {
+          const b = artBusy(t.q('.ar').value);
+          t.q('.arw').innerHTML = b.length ? '<div class="warn">⚠ Этот артикул уже в работе: ' + b.map(x => esc((x.num || 'новая') + ' — ' + x.status)).join(', ') + '</div>' : '';
+        };
+        t.q('.ar').oninput = () => {
+          t.extra = {};
+          const res = stockFind(t.q('.ar').value);
+          t.q('.sug').innerHTML = res.map((r, i) => '<button class="pw" data-si="' + i + '"><span class="notr"><b>' + esc(r[0]) + '</b> · ' + esc(r[1]) + ' ' + esc(r[2]) + '</span><b class="notr">' +
+            esc([r[3], r[4] ? r[4] + ' мм' : '', r[5]].filter(Boolean).join(' · ')) + (r[6] ? ' · в заказе ' + esc(r[6]) : '') + '</b></button>').join('');
+          t.res = res;
+          busyNote();
+        };
+        t.q('.sug').onclick = e => {
+          const b = e.target.closest('[data-si]');
+          if (!b) return;
+          e.preventDefault();
+          const r = t.res[Number(b.dataset.si)];
+          t.q('.ar').value = r[0]; t.q('.sz').value = r[1]; t.q('.tr').value = r[2];
+          t.extra = { store: r[3], depth: r[4], code0: r[5] };
+          t.q('.sug').innerHTML = '';
+          if (r[6]) toast('Внимание: шина в заказе клиента ' + r[6]);
+          busyNote();
+        };
+        t.q('.tdel').onclick = e => { e.preventDefault(); box.remove(); tires.splice(tires.indexOf(t), 1); renum(); };
+        tires.push(t); renum();
+        return t;
+      }
+      addTire();
+      $('addart').onclick = () => { const t = addTire(); t.q('.ar').focus(); t.box.scrollIntoView({ block: 'start' }); };
+      const allClients = () => Object.keys(st.clients).map(k => st.clients[k]);
+      function showSel() {
+        $('csel').innerHTML = client ? '<div class="card sel"><b>' + esc(client.name) + '</b> ' + esc(client.phone || '') + ' <button class="link" id="cchg">изменить</button></div>' : '';
+        $('cfind').hidden = !!client;
+        if (client) $('cchg').onclick = () => { client = null; showSel(); };
+      }
+      $('cq').oninput = () => {
+        const q = $('cq').value.trim().toLowerCase();
+        const res = q ? allClients().filter(c => (c.name + ' ' + c.phone).toLowerCase().indexOf(q) >= 0).slice(0, 8) : [];
+        $('cres').innerHTML = res.map(c => '<button class="pw" data-cid="' + esc(c.id) + '"><span>' + esc(c.name) + '</span><b>' + esc(c.phone || '') + '</b></button>').join('');
+      };
+      $('cres').onclick = e => { const b = e.target.closest('[data-cid]'); if (b) { e.preventDefault(); client = st.clients[b.dataset.cid]; showSel(); } };
+      const showKind = () => { $('ubox').hidden = kind !== L.K.U; };
+      f.querySelectorAll('input[name=kind]').forEach(r => r.onchange = () => { kind = f.querySelector('input[name=kind]:checked').value; showKind(); });
+      showKind(); showSel();
+      $('save').onclick = async () => {
+        if (kind === L.K.U && !client) return alert('Выберите клиента');
+        for (let i = 0; i < tires.length; i++) {
+          const t = tires[i], no = tires.length > 1 ? 'Шина ' + (i + 1) + ': ' : '';
+          const why = !t.q('.ar').value.trim() ? 'впишите артикул' : !t.q('.sz').value.trim() ? 'впишите размер' : '';
+          if (why) { t.box.scrollIntoView({ block: 'start' }); return alert(no + why); }
+          if (artBusy(t.q('.ar').value).length && !confirm(no + 'артикул ' + t.q('.ar').value.trim() + ' уже в работе. Всё равно дать задание?')) return;
+        }
+        const n = tires.length, batch = n > 1 ? 'b-' + uuid() : '', uids = [];
+        const payEl = f.querySelector('input[name=pay]:checked');
+        for (const t of tires) {
+          const uid = 'k-' + uuid();
+          const ok = act('task', uid, Object.assign({
+            kind: kind, art: t.q('.ar').value.trim(), size: t.q('.sz').value.trim(), tire: t.q('.tr').value.trim(),
+            client: client ? client.id : '',
+            pay: payEl ? payEl.value : '', note: $('nt').value.trim(), batch: batch, of: n
+          }, t.extra));
+          if (!ok) break;
+          uids.push(uid);
+        }
+        await saveAll();
+        if (!uids.length) return;
+        toast(n > 1 ? 'Задание: ' + shin(uids.length) + ' — партия' : 'Задание дано');
+        history.back();
+        setTimeout(() => batch ? go('batch', { b: batch }) : go('card', { uid: uids[0] }), 50);
+        sync();
+      };
+    });
+  }
+  // Шина под клиента: нет на складе или утиль — менеджер решил с клиентом.
+  function formDecide(c) {
+    openForm('Замена или возврат · ' + (c.num || ''), f => {
+      f.innerHTML = clientLine(c) + '<div class="card">Арт. <b>' + esc(c.art || '—') + '</b> · ' + esc(c.size) + '<br>' +
+        (c.todo1c === 'списать' || (c.hist || []).some(x => /нет на складе/i.test(x.what)) ? 'Шины нет на складе.' : 'Шина в утиль.') + ' Что решили с клиентом?</div>' +
+        '<button class="btn big ok" id="rep">🔁 Замена — дать новое задание с другим артикулом</button>' +
+        '<button class="btn big" id="ref">💸 Возврат денег</button>' +
+        '<label>Заметка (необязательно)<input id="nt"></label>';
+      $('rep').onclick = () => {
+        if (!act('decide', c.uid, { how: 'замена', note: $('nt').value.trim() })) return;
+        saveAll(); sync();
+        history.back();
+        setTimeout(() => formTask({ kind: L.K.U, client: c.client, pay: c.pay }), 50);
+      };
+      $('ref').onclick = () => { if (confirm('Клиенту — возврат денег? Задание закроется.')) submitForm('decide', c.uid, { how: 'возврат', note: $('nt').value.trim() }); };
+    });
+  }
+  // Кладовщик: что поменять в 1С по этой шине.
+  function formC1(c) {
+    openForm('1С · арт. ' + (c.art || ''), f => {
+      const what = c.todo1c;
+      // Готовая шина (решение владельца 15.12): состояние не изменилось — только перевести
+      // со склада полуфабрикатов на склад готовой продукции; изменилось — ещё и поменять состояние.
+      const norm = s => String(s || '').toLowerCase().replace(/\s+/g, '');
+      const changed = !!c.code && norm(c.code) !== norm(c.code0);
+      const pf = /полуфаб/i.test(c.store || '');
+      const steps = [];
+      if (changed) steps.push('Поменять состояние: <span class="notr">' + esc(c.code0 || '—') + '</span> → <b class="notr">' + esc(c.code) + '</b>');
+      if (pf) steps.push('Перевести со «Склада полуфабрикатов» на <b>склад готовой продукции</b>');
+      else if (!c.store) steps.push('Если шина на складе полуфабрикатов — перевести на <b>склад готовой продукции</b>');
+      if (!steps.length) steps.push('Ничего менять не нужно: состояние то же (<span class="notr">' + esc(c.code0 || c.code || '—') + '</span>), шина уже на «' + esc(c.store) + '»');
+      const lines = what === 'готова'
+        ? '<dt>Что сделать в 1С</dt><dd>' + (steps.length > 1 ? steps.map((s, i) => (i + 1) + '. ' + s).join('<br>') : steps[0]) + '</dd>'
+        : what === 'утиль' ? '<dt>Результат осмотра</dt><dd><b>Утиль (реал.)</b></dd>'
+        : '<dt>Что сделать</dt><dd><b>Списать</b> — шины нет на складе (подтверждено)</dd>';
+      f.innerHTML = '<div class="card"><dl><dt>Артикул</dt><dd><b class="notr">' + esc(c.art || '—') + '</b></dd><dt>Шина</dt><dd>' + esc([c.size, c.tire].filter(Boolean).join(' · ')) + '</dd>' +
+        lines + '</dl></div><div class="hint">Сделайте это в 1С, потом нажмите кнопку — дело пропадёт из списка.</div>' +
+        '<button class="btn big ok" id="ok">📝 Обновил в 1С</button>';
+      $('ok').onclick = () => submitForm('c1', c.uid, {});
+    });
+  }
+
   const HANDLERS = {
     inspect: formInspect, agree: formAgree, util: formUtil, hidden: formHidden, done: formDone, check: formCheck,
-    pay: formPay, reassign: formReassign, issue: formIssue, edit: formEdit,
-    start: c => { if (confirm('Начать ремонт ' + (c.num || c.size) + '?')) doAct('start', c.uid, {}); }
+    pay: formPay, reassign: formReassign, issue: formIssue, edit: formEdit, decide: formDecide, c1: formC1,
+    start: c => { if (confirm('Начать ремонт ' + (c.num || c.size) + '?')) doAct('start', c.uid, {}); },
+    lost: c => { if (confirm('Не можете найти шину арт. ' + (c.art || '') + '? Кладовщик и менеджер получат сообщение, а вы берите следующую шину.')) doAct('lost', c.uid, {}); },
+    found: c => { if (confirm('Шина арт. ' + (c.art || '') + ' нашлась? Задание вернётся мастеру.')) doAct('found', c.uid, {}); },
+    nostock: c => {
+      if (confirm('Подтверждаете: шины арт. ' + (c.art || '') + ' нет на складе?\nКладовщику — списать в 1С' + (L.kindOf(c) === L.K.U ? ', менеджеру — замена или возврат денег.' : '.'))) doAct('nostock', c.uid, {});
+    }
   };
 
   function rejectsView() {
@@ -1167,8 +1522,9 @@ const APP_VERSION = '1.3.3';
   // ---------- нажатия ----------
   document.addEventListener('click', e => {
     if (e.target.closest('[data-bsel],[data-ball]')) return;  // галочки партии обрабатывает экран партии
-    const t = e.target.closest('[data-uid],[data-tab],[data-accept],[data-act],[data-back],[data-sync],[data-cmt],[data-link],[data-batch],[data-order],[data-push],#notice,#bar');
+    const t = e.target.closest('[data-uid],[data-tab],[data-accept],[data-task],[data-act],[data-back],[data-sync],[data-cmt],[data-link],[data-batch],[data-order],[data-pic],[data-push],#notice,#bar');
     if (!t) return;
+    if (t.dataset.pic) return picView([st.cards[t.dataset.pic]]);
     if (t.dataset.push) return t.dataset.push === 'on' ? pushOn() : t.dataset.push === 'off' ? pushOff() : pushTest();
     if (t.dataset.batch) return go('batch', { b: t.dataset.batch });
     if (t.dataset.order) { const oc = st.cards[t.dataset.order]; return oc && makeOrder([oc]); }
@@ -1187,6 +1543,7 @@ const APP_VERSION = '1.3.3';
     if (t.dataset.sync != null) return sync();
     if (t.dataset.tab) { tab = t.dataset.tab; try { localStorage.setItem('remont-tab', tab); } catch (er) {} return render(); }
     if (t.dataset.accept != null) return formAccept();
+    if (t.dataset.task != null) return formTask();
     if (t.dataset.uid) return go('card', { uid: t.dataset.uid });
     const top = stack[stack.length - 1];
     const c = top.uid && st.cards[top.uid];
@@ -1205,6 +1562,7 @@ const APP_VERSION = '1.3.3';
       rejects = await kvGet('rejects') || [];
       lastSync = await kvGet('lastSync') || 0;
       pend = await photoAll() || [];
+      stock = await kvGet('stock') || null;
     } catch (e) { alert('Память телефона недоступна: ' + e.message); }
     if (relinked) snap = null;  // открыли другую личную ссылку — загрузить заново
     rebuild();
