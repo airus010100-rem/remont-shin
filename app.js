@@ -3,7 +3,8 @@
 // 1.3: пуш-уведомления — кнопка «Включить уведомления», нажатие на уведомление открывает шину.
 // 1.4: этап 2 «Склад» — «Задание со склада» (ходовой размер или под клиента) с подсказками артикулов из остатков 1С,
 //      «Не могу найти», вкладка кладовщика «Склад» (обновить / списать в 1С), код состояния 1С при осмотре.
-const APP_VERSION = '1.4';
+// 1.4.2: в «Задании со склада» под клиента можно завести нового клиента (как в приёмке), 21.12.2026.
+const APP_VERSION = '1.4.2';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -1353,6 +1354,7 @@ const APP_VERSION = '1.4';
       const p = me();
       const P = snap.price || { groups: [] };
       const canU = L.anyRole(p, ['Менеджер', 'Руководитель']);
+      const mgrs = Object.keys(st.people).map(k => st.people[k]).filter(x => x.active !== false && L.has(x, 'Менеджер'));
       let kind = pre.kind === L.K.U && canU ? L.K.U : L.K.W;
       let client = pre.client ? st.clients[pre.client] || null : null;
       const si = (snap && snap.stock) || {};
@@ -1361,7 +1363,9 @@ const APP_VERSION = '1.4';
           '<label><input type="radio" name="kind" value="под клиента"' + (kind === L.K.U ? ' checked' : '') + '> Под клиента (продана)</label></div>' : '') +
         '<div id="ubox"><div class="lbl">Клиент</div><div id="csel"></div>' +
         '<div id="cfind"><input id="cq" placeholder="Название или телефон клиента" autocomplete="off"><div id="cres"></div>' +
-        '<div class="hint">Нового клиента заводят через «Приёмку шины»; здесь — только из уже известных.</div></div>' +
+        '<button class="btn" id="cnew">＋ Новый клиент</button></div>' +
+        '<div id="cnewbox" hidden class="card"><label>Название / имя<input id="cn"></label><label>Телефон<input id="cp" type="tel"></label>' +
+        '<label>Менеджер клиента<select id="cm"><option value="">— выберите —</option>' + mgrs.map(x => '<option value="' + esc(x.id) + '"' + (x.id === p.id ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') + '</select></label></div>' +
         '<div class="lbl">Оплата</div>' + ['оплачено', 'предоплата', 'не оплачено'].map(x => '<label class="chk"><input type="radio" name="pay" value="' + x + '"' +
           ((pre.pay || 'оплачено') === x ? ' checked' : '') + '> ' + x + '</label>').join('') + '</div>' +
         '<div class="hint">' + (stock ? 'Подсказки — остатки 1С' + (si.at ? ' от ' + dt(stock.at) : '') + '. Начните вводить артикул или размер. Можно вписать и артикул, которого нет в списке.'
@@ -1417,8 +1421,9 @@ const APP_VERSION = '1.4';
       function showSel() {
         $('csel').innerHTML = client ? '<div class="card sel"><b>' + esc(client.name) + '</b> ' + esc(client.phone || '') + ' <button class="link" id="cchg">изменить</button></div>' : '';
         $('cfind').hidden = !!client;
-        if (client) $('cchg').onclick = () => { client = null; showSel(); };
+        if (client) { $('cnewbox').hidden = true; $('cchg').onclick = () => { client = null; showSel(); }; }
       }
+      $('cnew').onclick = e => { e.preventDefault(); $('cnewbox').hidden = false; $('cn').value = $('cq').value; $('cn').focus(); };
       $('cq').oninput = () => {
         const q = $('cq').value.trim().toLowerCase();
         const res = q ? allClients().filter(c => (c.name + ' ' + c.phone).toLowerCase().indexOf(q) >= 0).slice(0, 8) : [];
@@ -1429,20 +1434,29 @@ const APP_VERSION = '1.4';
       f.querySelectorAll('input[name=kind]').forEach(r => r.onchange = () => { kind = f.querySelector('input[name=kind]:checked').value; showKind(); });
       showKind(); showSel();
       $('save').onclick = async () => {
-        if (kind === L.K.U && !client) return alert('Выберите клиента');
+        let newClient = null;
+        if (kind === L.K.U && !client) {
+          if ($('cnewbox').hidden) return alert('Выберите клиента или нажмите «Новый клиент»');
+          const name = $('cn').value.trim();
+          if (!name) return alert('Впишите название клиента');
+          if (!$('cm').value) return alert('Выберите менеджера клиента');
+          newClient = { id: 'c-' + uuid(), name: name, phone: $('cp').value.trim(), mgr: $('cm').value };
+        }
         for (let i = 0; i < tires.length; i++) {
           const t = tires[i], no = tires.length > 1 ? 'Шина ' + (i + 1) + ': ' : '';
           const why = !t.q('.ar').value.trim() ? 'впишите артикул' : !t.q('.sz').value.trim() ? 'впишите размер' : '';
           if (why) { t.box.scrollIntoView({ block: 'start' }); return alert(no + why); }
           if (artBusy(t.q('.ar').value).length && !confirm(no + 'артикул ' + t.q('.ar').value.trim() + ' уже в работе. Всё равно дать задание?')) return;
         }
+        if (newClient && !act('client', '', newClient)) return;
+        const cid = newClient ? newClient.id : client ? client.id : '';
         const n = tires.length, batch = n > 1 ? 'b-' + uuid() : '', uids = [];
         const payEl = f.querySelector('input[name=pay]:checked');
         for (const t of tires) {
           const uid = 'k-' + uuid();
           const ok = act('task', uid, Object.assign({
             kind: kind, art: t.q('.ar').value.trim(), size: t.q('.sz').value.trim(), tire: t.q('.tr').value.trim(),
-            client: client ? client.id : '',
+            client: kind === L.K.U ? cid : '',
             pay: payEl ? payEl.value : '', note: $('nt').value.trim(), batch: batch, of: n
           }, t.extra));
           if (!ok) break;
