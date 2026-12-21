@@ -177,6 +177,7 @@ var L = (function () {
       var w = {
         uid: a.uid, num: '', batch: str(p.batch, 60), batchNum: '', kind: tk, client: tcl ? tcl.id : '', mgr: tmgr,
         art: art, store: str(p.store, 60), depth: str(p.depth, 20), code0: str(p.code0, 100), code: '',
+        foto: /^[A-Za-z0-9_-]{20,80}$/.test(str(p.foto, 80)) ? str(p.foto, 80) : '',  // 1.4.3: id фото 1С на Google Диске
         size: str(p.size, 80), group: str(p.group, 200), tire: str(p.tire, 200), serial: '',
         disk: false, wait: false, approx: '', note: str(p.note, 1000),
         works: [], toPay: null, pay: tk === K.U ? (PAY.indexOf(p.pay) >= 0 ? p.pay : 'оплачено') : 'без оплаты', method: '', outcome: '', again: false,
