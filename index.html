@@ -107,6 +107,13 @@
   .st11, .st12 { color: #5a4a8a; } .st13, .st16, .st17 { color: var(--no); } .st14, .st15 { color: #8a6a00; } .st18, .st19, .st20, .st21 { color: var(--muted); }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
   .chip { border: 1px solid var(--line); background: #fff; border-radius: 16px; padding: 8px 12px; font-size: 15px; color: var(--ink); cursor: pointer; }
+  /* 1.4.3: фото из 1С */
+  .f1c { display: block; position: relative; margin: 6px 0; max-width: 360px; min-height: 60px; background: #eee; border-radius: 8px; overflow: hidden; }
+  .f1c img { display: block; width: 100%; height: auto; max-height: 420px; object-fit: contain; }
+  .f1c.bad img { display: none; }
+  .f1c.bad::after { content: 'Фото не загрузилось — нет интернета?'; display: block; padding: 18px 12px; color: var(--muted, #777); font-size: 14px; }
+  .sug .pw .sth { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; flex: none; background: #eee; }
+  .sug .pw .sth + span { flex: 1 1 60%; }
   .sug .pw { flex-wrap: wrap; } .sug .pw b { white-space: normal; font-weight: 400; font-size: 13px; }
   #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #222; color: #fff; padding: 10px 16px; border-radius: 20px; font-size: 15px; z-index: 10; max-width: 90%; }
 </style>
