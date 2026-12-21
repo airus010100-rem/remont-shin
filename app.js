@@ -4,7 +4,8 @@
 // 1.4: этап 2 «Склад» — «Задание со склада» (ходовой размер или под клиента) с подсказками артикулов из остатков 1С,
 //      «Не могу найти», вкладка кладовщика «Склад» (обновить / списать в 1С), код состояния 1С при осмотре.
 // 1.4.2: в «Задании со склада» под клиента можно завести нового клиента (как в приёмке), 21.12.2026.
-const APP_VERSION = '1.4.2';
+// 1.4.3: фото шины из 1С (Google Диск) в «Задании со склада» — в подсказках, в форме после выбора и в карточке, 21.12.2026.
+const APP_VERSION = '1.4.3';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -177,6 +178,20 @@ const APP_VERSION = '1.4.2';
       const d = await api('stock');
       if (d && d.rows && d.rows.length) { stock = { at: d.at, rows: d.rows }; stockIdx = null; await kvSet('stock', stock); }
     } catch (e) {}  // не страшно: подсказки — по старому списку, артикул можно вписать руками
+  }
+  // 1.4.3: фото из 1С. В остатках 8-я колонка — id файла на Google Диске; показываем превью Диска
+  // (обычная картинка, без скачивания в приложение). Нажатие — крупно. Без интернета — надпись вместо фото.
+  const fotoSrc = (id, w) => 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(id) + '&sz=w' + (w || 800);
+  function fotoOfArt(art) {
+    if (!stock || !art) return '';
+    const a = String(art).trim().toLowerCase();
+    const r = stock.rows.find(x => String(x[0]).toLowerCase() === a);
+    return (r && r[7]) || '';
+  }
+  function fotoHtml(id, small) {
+    if (!id) return '';
+    return '<a class="f1c' + (small ? ' sm' : '') + '" href="' + esc(fotoSrc(id, 1600)) + '" target="_blank" rel="noopener noreferrer">' +
+      '<img src="' + esc(fotoSrc(id, small ? 160 : 800)) + '" alt="" referrerpolicy="no-referrer" onerror="this.parentNode.classList.add(\'bad\')"></a>';
   }
   let stockIdx = null;
   const normSz = s => String(s || '').toLowerCase().replace(/,/g, '.').replace(/\s+/g, '').replace(/[хx×*]/g, 'x');
@@ -631,7 +646,8 @@ const APP_VERSION = '1.4.2';
       (kd === L.K.C ? '<dt>К оплате</dt><dd><b>' + rub(L.toPay(c)) + '</b> · ' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + '</dd>' : '') +
       (c.outcome ? '<dt>Итог</dt><dd>' + esc(c.outcome) + '</dd>' : '') +
       (c.ship ? '<dt>Отгрузка</dt><dd>' + esc(c.ship) + (pp.issued ? ' · ' + esc(pp.issued) : '') + '</dd>' : '') +
-      '</dl>' + (c.unpaid ? '<div class="warn">⚠ Отгружена без оплаты' + (kd === L.K.C ? ' — долг ' + rub(L.toPay(c)) : '') + '</div>' : '') +
+      '</dl>' + (kd !== L.K.C && (c.foto || fotoOfArt(c.art)) ? '<div class="lbl">Фото из 1С (нажмите — крупно)</div>' + fotoHtml(c.foto || fotoOfArt(c.art)) : '') +
+      (c.unpaid ? '<div class="warn">⚠ Отгружена без оплаты' + (kd === L.K.C ? ' — долг ' + rub(L.toPay(c)) : '') + '</div>' : '') +
       worksTable(c) + photoStrip(c, 'до') + photoStrip(c, 'после') + '</div>';
     const main = acts.filter(t => t !== 'edit');
     if (main.length) h += '<div class="acts">' + main.map(t => '<button class="btn big" data-act="' + t + '">' + ACT_LABEL[t] + '</button>').join('') + '</div>';
@@ -1383,7 +1399,7 @@ const APP_VERSION = '1.4.2';
         const box = document.createElement('div');
         box.className = 'card tire';
         box.innerHTML = '<div class="thead"><b class="tno"></b><button class="link tdel">убрать</button></div>' +
-          '<label>Артикул<input class="ar notr" autocomplete="off" placeholder="артикул или размер"></label><div class="sug"></div><div class="arw"></div>' +
+          '<label>Артикул<input class="ar notr" autocomplete="off" placeholder="артикул или размер"></label><div class="sug"></div><div class="arw"></div><div class="tfoto"></div>' +
           '<label>Размер<input class="sz" list="dlsz" autocomplete="off"></label>' +
           '<label>Шина: бренд, модель<input class="tr" list="dlbr" autocomplete="off"></label>';
         $('tires').appendChild(box);
@@ -1394,8 +1410,9 @@ const APP_VERSION = '1.4.2';
         };
         t.q('.ar').oninput = () => {
           t.extra = {};
+          t.q('.tfoto').innerHTML = '';
           const res = stockFind(t.q('.ar').value);
-          t.q('.sug').innerHTML = res.map((r, i) => '<button class="pw" data-si="' + i + '"><span class="notr"><b>' + esc(r[0]) + '</b> · ' + esc(r[1]) + ' ' + esc(r[2]) + '</span><b class="notr">' +
+          t.q('.sug').innerHTML = res.map((r, i) => '<button class="pw" data-si="' + i + '">' + (r[7] ? '<img class="sth" src="' + esc(fotoSrc(r[7], 160)) + '" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">' : '') + '<span class="notr"><b>' + esc(r[0]) + '</b> · ' + esc(r[1]) + ' ' + esc(r[2]) + '</span><b class="notr">' +
             esc([r[3], r[4] ? r[4] + ' мм' : '', r[5]].filter(Boolean).join(' · ')) + (r[6] ? ' · в заказе ' + esc(r[6]) : '') + '</b></button>').join('');
           t.res = res;
           busyNote();
@@ -1406,8 +1423,9 @@ const APP_VERSION = '1.4.2';
           e.preventDefault();
           const r = t.res[Number(b.dataset.si)];
           t.q('.ar').value = r[0]; t.q('.sz').value = r[1]; t.q('.tr').value = r[2];
-          t.extra = { store: r[3], depth: r[4], code0: r[5] };
+          t.extra = { store: r[3], depth: r[4], code0: r[5], foto: r[7] || '' };
           t.q('.sug').innerHTML = '';
+          t.q('.tfoto').innerHTML = r[7] ? '<div class="lbl">Фото из 1С — та ли шина?</div>' + fotoHtml(r[7]) : '<div class="hint">У этой шины в 1С нет фото.</div>';
           if (r[6]) toast('Внимание: шина в заказе клиента ' + r[6]);
           busyNote();
         };
