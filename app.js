@@ -5,7 +5,9 @@
 //      «Не могу найти», вкладка кладовщика «Склад» (обновить / списать в 1С), код состояния 1С при осмотре.
 // 1.4.2: в «Задании со склада» под клиента можно завести нового клиента (как в приёмке), 21.12.2026.
 // 1.4.3: фото шины из 1С (Google Диск) в «Задании со склада» — в подсказках, в форме после выбора и в карточке, 21.12.2026.
-const APP_VERSION = '1.4.3';
+// 1.4.4: исправления — двойное нажатие, вопрос при «Назад» и черновик приёмки, комментарий не стирается, отправка без ожидания,
+//      внесено / доплата в карточке, 28.12.2026.
+const APP_VERSION = '1.4.4';
 // Всё хранится в телефоне; действия копятся в очереди и уходят на сервер сами, когда есть интернет.
 (function () {
   'use strict';
@@ -114,9 +116,27 @@ const APP_VERSION = '1.4.3';
   const shin = n => n + ' ' + (n % 10 === 1 && n % 100 !== 11 ? 'шина' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 'шины' : 'шин');
 
   // ---------- отправка на сервер ----------
-  async function sync() {
-    if (busy || !cfg.t) return;
+  // 1.4.4: отправка идёт одна за раз. Нажали кнопку, пока она идёт, — сразу после неё уйдёт ещё одна (раньше ждали до минуты).
+  let again = false, flight = Promise.resolve();
+  function sync() {
+    if (!cfg.t) return Promise.resolve();
+    if (busy) { again = true; return flight; }
     busy = true; bar();
+    flight = (async () => {
+      try {
+        let ok;
+        do {
+          again = false;
+          ok = await syncActions();
+          if (ok && !again) await uploadPhotos();
+        } while (ok && again);
+      } catch (e) { netErr = e.message; }
+      busy = false; bar();
+      stockLoad();
+    })();
+    return flight;
+  }
+  async function syncActions() {
     try {
       const sent = queue.slice();
       const d = await api('sync', { actions: sent });
@@ -133,35 +153,32 @@ const APP_VERSION = '1.4.3';
       snap = d; lastSync = Date.now(); netErr = ''; srvErr = '';
       await saveAll();
       rebuild();
-      busy = false;
       refresh();
       if (openLater) { const o = openLater; openLater = null; if (me() && ((o.uid && st.cards[o.uid]) || (o.b && cards().some(c => c.batch === o.b)))) openFrom(o); }
       pushCheck();
-      await uploadPhotos();
-      await stockLoad();
+      return true;
     } catch (e) {
       if (e.server) srvErr = e.message; else netErr = e.message;
-    } finally {
-      busy = false; bar();
+      return false;
     }
   }
   async function uploadPhotos() {
     let done = 0;
     for (const p of pend.slice().sort((a, b) => a.t - b.t)) {
+      if (again) break;  // нажали кнопку — сначала отправить её, потом остальные фото
       const c = snap && snap.cards[p.uid];
       if (!c || !c.num) continue;  // шина ещё не дошла до сервера
-      busy = true; bar();
       try {
         const r = await api('photo', { uid: p.uid, kind: p.kind, pid: p.pid, b64: p.data.split(',')[1] });
         c.photos = c.photos || [];
         if (!c.photos.some(x => x.pid === r.pid)) c.photos.push(r);
         await photoDel(p.pid);
         pend = pend.filter(x => x.pid !== p.pid);
-        done++;
+        done++; bar();
       } catch (e) {
         if (e.server) srvErr = e.message; else netErr = e.message;
         break;
-      } finally { busy = false; }
+      }
     }
     if (done) { await kvSet('snap', snap); rebuild(); refresh(); }
   }
@@ -169,15 +186,17 @@ const APP_VERSION = '1.4.3';
   // ---------- остатки 1С для подсказок артикулов (1.4) ----------
   // Хранятся в телефоне (работают без интернета); скачиваются заново, только когда на сервере новый отчёт.
   // Строка: [артикул, размер, модель, склад, протектор мм, состояние, заказ клиента]
-  let stock = null;  // { at, rows }
+  let stock = null, stockBusy = false;  // stock = { at, rows }
   const canTask = p => L.anyRole(p, ['Мастер', 'Менеджер', 'Руководитель']);
   async function stockLoad() {
     const p = me(), info = snap && snap.stock;
-    if (!p || !canTask(p) || !info || !info.at || (stock && stock.at === info.at)) return;
+    if (!p || !canTask(p) || !info || !info.at || (stock && stock.at === info.at) || stockBusy) return;
+    stockBusy = true;
     try {
       const d = await api('stock');
       if (d && d.rows && d.rows.length) { stock = { at: d.at, rows: d.rows }; stockIdx = null; await kvSet('stock', stock); }
     } catch (e) {}  // не страшно: подсказки — по старому списку, артикул можно вписать руками
+    stockBusy = false;
   }
   // 1.4.3: фото из 1С. В остатках 8-я колонка — id файла на Google Диске; показываем превью Диска
   // (обычная картинка, без скачивания в приложение). Нажатие — крупно. Без интернета — надпись вместо фото.
@@ -303,6 +322,7 @@ const APP_VERSION = '1.4.3';
   let openLater = null;  // шина ещё не пришла с сервера — открыть после обновления
   function openFrom(o) {
     if (!o) return;
+    if (leaving || (formDirty() && !confirm(stack[stack.length - 1].ask))) return;
     if (!st || (o.uid && !st.cards[o.uid]) || (o.b && !cards().some(c => c.batch === o.b))) { openLater = o; if (!st) return; }
     if (o.tab) { tab = o.tab; try { localStorage.setItem('remont-tab', tab); } catch (e) {} }
     stack = [{ v: 'home' }];
@@ -338,8 +358,17 @@ const APP_VERSION = '1.4.3';
     history.pushState({ d: stack.length }, '');
     render(); window.scrollTo(0, 0);
   }
+  // 1.4.4: dirty — в форме уже что-то ввели (текст, фото, работы): при «Назад» спросить, а не стирать молча.
+  const ASK = 'Выйти без сохранения? То, что вы ввели, пропадёт.';
+  const formDirty = () => { const top = stack[stack.length - 1]; return top.v === 'form' && top.dirty; };
+  function touch(box) { const top = stack[stack.length - 1]; if (top.v === 'form' && (!box || $('main').contains(box))) { top.dirty = true; if (top.onTouch) top.onTouch(); } }
+  document.addEventListener('input', e => {
+    const x = e.target;
+    if (x.closest && x.closest('#fbody') && (x.tagName === 'TEXTAREA' || (x.tagName === 'INPUT' && ['radio', 'checkbox', 'file'].indexOf(x.type) < 0))) touch();
+  });
   function openForm(title, build) {
-    stack.push({ v: 'form' });
+    stack.push({ v: 'form', dirty: false, ask: ASK });
+    drawn = '';
     history.pushState({ d: stack.length }, '');
     const m = $('main');
     m.innerHTML = '<div class="top"><button class="back" data-back>‹ Назад</button><h2>' + esc(title) + '</h2></div><div id="fbody"></div>';
@@ -347,12 +376,58 @@ const APP_VERSION = '1.4.3';
     build($('fbody'));
   }
   function back() { history.back(); }
-  window.addEventListener('popstate', () => { if (stack.length > 1) stack.pop(); render(); });
-  function refresh() { const top = stack[stack.length - 1]; if (top.v !== 'form') render(); else bar(); }
+  // 1.4.4: выйти из формы после сохранения. Пока выходим (и пока сохраняем) — нажатия не действуют: второе нажатие не создаст вторую шину.
+  let leaving = false, leaveT = 0, after = null;
+  function lock(on) { leaving = on; clearTimeout(leaveT); }
+  function leave(then) {
+    lock(true); after = then || null;
+    leaveT = setTimeout(() => { leaving = false; }, 2000);  // на всякий случай: приложение не должно «застыть»
+    history.back();
+  }
+  document.addEventListener('click', e => { if (leaving) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+  window.addEventListener('popstate', () => {
+    const saved = leaving, f = after;
+    if (!saved && formDirty() && !confirm(stack[stack.length - 1].ask)) { history.pushState({ d: stack.length }, ''); return; }
+    lock(false); after = null;
+    if (stack.length > 1) stack.pop();
+    render();
+    if (f) f();
+  });
+  // 1.4.4: пока человек пишет комментарий или ищет, экран не перерисовываем — обновится, когда закончит (или через 2 минуты без ввода).
+  let later = false, typedAt = 0;
+  ['focusin', 'input'].forEach(ev => document.addEventListener(ev, () => { typedAt = Date.now(); }));
+  document.addEventListener('focusout', () => setTimeout(() => { if (later) refresh(); }, 500));
+  function typing() {
+    const x = document.activeElement;
+    return !!x && $('main').contains(x) && Date.now() - typedAt < 120000 &&
+      (x.tagName === 'SELECT' || x.tagName === 'TEXTAREA' || (x.tagName === 'INPUT' && x.type !== 'checkbox' && x.type !== 'radio'));
+  }
+  function refresh() {
+    const top = stack[stack.length - 1];
+    if (top.v === 'form') return bar();
+    if (typing()) { later = true; return bar(); }
+    if (top.v === 'home' && tab === 'people' && $('people') && $('people').dataset.ok) return bar();  // список людей не перезагружать под рукой
+    render();
+  }
 
+  // 1.4.4: тот же экран рисуется заново — вернуть набранный текст и раскрытые списки.
+  let drawn = '';
+  const viewKey = () => { const top = stack[stack.length - 1]; return top.v + '|' + (top.uid || top.b || tab); };
   function render() {
+    const m = $('main'), keep = drawn && drawn === viewKey() && {
+      txt: ['cmt', 'fq'].filter(id => $(id)).map(id => [id, $(id).value]),
+      open: Array.from(m.querySelectorAll('details')).map(x => x.open)
+    };
+    later = false;
+    draw(m);
+    if (stack[stack.length - 1].v === 'form') return;
+    drawn = viewKey();
+    if (!keep || keep === true) return;
+    keep.txt.forEach(x => { if ($(x[0])) $(x[0]).value = x[1]; });
+    m.querySelectorAll('details').forEach((x, i) => { if (keep.open[i]) x.open = true; });
+  }
+  function draw(m) {
     bar();
-    const m = $('main');
     const top = stack[stack.length - 1];
     if (top.v === 'form') return;
     if (!cfg.t) {
@@ -413,7 +488,8 @@ const APP_VERSION = '1.4.3';
       (c.wait && !L.isFinal(c) ? ' · <span class="warn">🚗 машина ждёт</span>' : '') +
       (c.again && c.status === S.AGREE ? ' · <span class="warn">повторно</span>' : '') +
       (c.todo1c && [S.READY1C, S.UTIL1C, S.WO1C].indexOf(c.status) < 0 ? ' · <span class="warn">📝 1С: ' + esc(L.TODO1C[c.todo1c] || c.todo1c) + '</span>' : '') +
-      (c.unpaid ? ' · <span class="warn">не оплачена</span>' : '') +
+      (c.unpaid ? ' · <span class="warn">не оплачена' + (kd === L.K.C ? ', долг ' + rub(L.due(c)) : '') + '</span>'
+        : kd === L.K.C && L.paidOf(c) && L.due(c) ? ' · <span class="warn">доплата ' + rub(L.due(c)) + '</span>' : '') +
       (pn ? ' · <span class="pend">⏳ не отправлено</span>' : '') + '</div></div>';
   }
   function section(title, list, hint) {
@@ -490,7 +566,7 @@ const APP_VERSION = '1.4.3';
   let flt = { st: '', mgr: '', q: '', closed: false, kind: '' };
   function allView(all) {
     const mgrs = Object.keys(st.people).map(k => st.people[k]).filter(x => L.has(x, 'Менеджер'));
-    let list = all.filter(c => flt.closed ? true : !L.isFinal(c) || c.todo1c);
+    let list = all.filter(c => flt.closed ? true : !L.isFinal(c) || c.todo1c || c.unpaid);  // 1.4.4: долги видны всегда
     if (flt.st) list = list.filter(c => c.status === flt.st);
     if (flt.mgr) list = list.filter(c => (c.mgr || '-') === flt.mgr);
     if (flt.kind) list = list.filter(c => flt.kind === 'клиентские' ? !isW(c) : L.kindOf(c) !== L.K.C);
@@ -526,6 +602,7 @@ const APP_VERSION = '1.4.3';
   function drawPeople(list) {
     const box = $('people');
     if (!box) return;
+    box.dataset.ok = '1';
     // 1.4: состояние остатков 1С (концепция п. 8: «когда пришли остатки из 1С»; больше 3 ч — тревога).
     const si = (snap && snap.stock) || {};
     const old = !si.at || Date.now() - si.at > 3 * 3600000;
@@ -574,12 +651,14 @@ const APP_VERSION = '1.4.3';
         L.ROLES.map(r => '<label class="chk"><input type="checkbox" value="' + esc(r) + '"' + (x && x.roles.indexOf(r) >= 0 ? ' checked' : '') + '> ' + esc(r) + '</label>').join('') +
         '<button class="btn big" id="psave">Сохранить</button>';
       $('psave').onclick = async () => {
+        const bt = $('psave');
+        bt.disabled = true;
         const roles = Array.from(f.querySelectorAll('input[type=checkbox]:checked')).map(i => i.value);
         try {
           const l = await api('adminSave', { id: x ? x.id : '', name: $('pn').value.trim(), roles: roles, active: x ? x.active : true });
-          onList(l); toast('Сохранено'); back();
+          onList(l); toast('Сохранено'); leave();
           if (!x) { const nx = l[l.length - 1]; setTimeout(() => shareLink(nx), 400); }
-        } catch (e) { alert('Не получилось: ' + e.message); }
+        } catch (e) { bt.disabled = false; alert('Не получилось: ' + e.message); }
       };
     });
   }
@@ -613,6 +692,11 @@ const APP_VERSION = '1.4.3';
       '<tr class="tot"><td>Итого по работам</td><td>' + rub(L.sumWorks(c.works, c.disc)) + '</td></tr></table>';
   }
 
+  // 1.4.4: «внесено 5 000 ₽, осталось доплатить 3 000 ₽» — когда сумма выросла после оплаты.
+  function paidNote(list) {
+    const got = list.reduce((s, c) => s + (c.pay === 'без оплаты' ? 0 : Math.min(L.paidOf(c), L.toPay(c))), 0), due = list.reduce((s, c) => s + L.due(c), 0);
+    return got && due ? 'внесено ' + rub(got) + ', осталось доплатить ' + rub(due) : '';
+  }
   function cardView(m, uid) {
     const c = st.cards[uid];
     if (!c) { m.innerHTML = '<div class="top"><button class="back" data-back>‹ Назад</button></div><div class="empty">Шина не найдена</div>'; return; }
@@ -643,11 +727,12 @@ const APP_VERSION = '1.4.3';
       (c.approx ? '<dt>Примерная цена</dt><dd>' + esc(c.approx) + '</dd>' : '') +
       (c.note ? '<dt>Заметка</dt><dd class="notr">' + esc(c.note) + '</dd>' : '') +
       (kd === L.K.U ? '<dt>Оплата шины</dt><dd>' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + '</dd>' : '') +
-      (kd === L.K.C ? '<dt>К оплате</dt><dd><b>' + rub(L.toPay(c)) + '</b> · ' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + '</dd>' : '') +
+      (kd === L.K.C ? '<dt>К оплате</dt><dd><b>' + rub(L.toPay(c)) + '</b> · ' + esc(c.pay) + (c.method ? ' (' + esc(c.method) + ')' : '') + (paidNote([c]) ? '<br><span class="warn">' + paidNote([c]) + '</span>' : '') +
+        (L.overpaid(c) && !L.isFinal(c) ? '<br><span class="warn">Клиент внёс лишнее: ' + rub(L.overpaid(c)) + '</span><br><small>Когда вернёте, отметьте оплату ещё раз.</small>' : '') + '</dd>' : '') +
       (c.outcome ? '<dt>Итог</dt><dd>' + esc(c.outcome) + '</dd>' : '') +
       (c.ship ? '<dt>Отгрузка</dt><dd>' + esc(c.ship) + (pp.issued ? ' · ' + esc(pp.issued) : '') + '</dd>' : '') +
       '</dl>' + (kd !== L.K.C && (c.foto || fotoOfArt(c.art)) ? '<div class="lbl">Фото из 1С (нажмите — крупно)</div>' + fotoHtml(c.foto || fotoOfArt(c.art)) : '') +
-      (c.unpaid ? '<div class="warn">⚠ Отгружена без оплаты' + (kd === L.K.C ? ' — долг ' + rub(L.toPay(c)) : '') + '</div>' : '') +
+      (c.unpaid ? '<div class="warn">⚠ Отгружена без оплаты' + (kd === L.K.C ? ' — долг ' + rub(L.due(c)) : '') + '</div>' : '') +
       worksTable(c) + photoStrip(c, 'до') + photoStrip(c, 'после') + '</div>';
     const main = acts.filter(t => t !== 'edit');
     if (main.length) h += '<div class="acts">' + main.map(t => '<button class="btn big" data-act="' + t + '">' + ACT_LABEL[t] + '</button>').join('') + '</div>';
@@ -679,7 +764,7 @@ const APP_VERSION = '1.4.3';
   }
   function submitForm(type, uid, p) {
     if (!act(type, uid, p)) return false;
-    saveAll(); back(); sync();
+    saveAll(); leave(); sync();
     return true;
   }
 
@@ -736,9 +821,9 @@ const APP_VERSION = '1.4.3';
         const x = items[b.dataset.add];
         const isW = wedge && WEDGE_RE.test(x.w.name);
         rows.push({ id: x.w.id, name: x.w.name, kind: x.w.kind, qty: 1, price: isW ? wp.price : (x.pr.price || 0), wedge: isW });
-        draw(); toast('Добавлено: ' + x.w.name);
+        draw(); touch(box); toast('Добавлено: ' + x.w.name);
       } else if (b.dataset.del != null) {
-        rows.splice(Number(b.dataset.del), 1); draw();
+        rows.splice(Number(b.dataset.del), 1); draw(); touch(box);
       } else if (b.dataset.wedge != null) {
         wedge = b.checked;
         rows.forEach(r => {
@@ -792,15 +877,17 @@ const APP_VERSION = '1.4.3';
         inp.onchange = async () => {
           const files = Array.from(inp.files || []);  // сначала забрать файлы, потом очищать поле
           inp.value = '';
+          box.dataset.busy = '1';
           for (const f of files) {
             if (already + arr.length >= max) { toast('Не больше ' + max + ' фото'); break; }
             try { arr.push(await compress(f)); } catch (e) { alert(e.message); }
           }
-          draw();
+          delete box.dataset.busy;
+          draw(); touch(box);
         };
       });
     }
-    box.onclick = e => { const b = e.target.closest('[data-pdel]'); if (b) { arr.splice(Number(b.dataset.pdel), 1); draw(); } };
+    box.onclick = e => { const b = e.target.closest('[data-pdel]'); if (b) { arr.splice(Number(b.dataset.pdel), 1); draw(); touch(box); } };
     draw();
   }
   async function savePhotos(uid, kind, arr) {
@@ -816,6 +903,11 @@ const APP_VERSION = '1.4.3';
   let SPR = { size: [], brand: [] };
   fetch('spravochnik.json').then(r => r.json()).then(j => { SPR = j; }).catch(() => {});
   const dl = (id, arr) => '<datalist id="' + id + '">' + (arr || []).map(v => '<option value="' + esc(v) + '">').join('') + '</datalist>';
+
+  // ---------- черновик приёмки (1.4.4) ----------
+  // Пока приёмка не сохранена, она лежит в памяти телефона: случайно вышли или телефон закрыл приложение во время съёмки — можно продолжить.
+  // Фото лежат отдельно от текста, чтобы не переписывать их на каждую букву.
+  const dropDraft = () => Promise.all([kvSet('draft', null), kvSet('draftPh', null)]).catch(() => {});
 
   // ---------- приёмка ----------
   function formAccept() {
@@ -846,7 +938,7 @@ const APP_VERSION = '1.4.3';
         });
         $('save').textContent = tires.length > 1 ? 'Принять ' + shin(tires.length) + ' (партия)' : 'Принять шину';
       }
-      function addTire(from) {
+      function addTire(from, photos) {
         const box = document.createElement('div');
         box.className = 'card tire';
         box.innerHTML = '<div class="thead"><b class="tno"></b><button class="link tdel">убрать</button></div>' +
@@ -866,12 +958,13 @@ const APP_VERSION = '1.4.3';
           t.touched = from.touched;
         }
         t.q('.sz').oninput = () => { if (!t.touched) t.q('.gr').value = L.guessGroup(t.q('.sz').value, P.groups); };
-        t.q('.gr').onchange = () => { t.touched = true; };
+        t.q('.gr').onchange = () => { t.touched = true; touch(); };
         t.q('.tdel').onclick = e => {
           e.preventDefault();
           if ((t.photos.length || t.q('.sz').value) && !confirm('Убрать эту шину из приёмки?')) return;
-          box.remove(); tires.splice(tires.indexOf(t), 1); renum();
+          box.remove(); tires.splice(tires.indexOf(t), 1); renum(); touch();
         };
+        if (photos) t.photos.push.apply(t.photos, photos);
         photoPicker(t.q('.phs'), t.photos, 0, 5);
         tires.push(t); renum();
         return t;
@@ -891,7 +984,7 @@ const APP_VERSION = '1.4.3';
         const res = q ? allClients().filter(c => (c.name + ' ' + c.phone).toLowerCase().indexOf(q) >= 0).slice(0, 8) : [];
         $('cres').innerHTML = res.map(c => '<button class="pw" data-cid="' + esc(c.id) + '"><span>' + esc(c.name) + '</span><b>' + esc(c.phone || '') + '</b></button>').join('');
       };
-      $('cres').onclick = e => { const b = e.target.closest('[data-cid]'); if (b) { client = st.clients[b.dataset.cid]; showSel(); } };
+      $('cres').onclick = e => { const b = e.target.closest('[data-cid]'); if (b) { client = st.clients[b.dataset.cid]; showSel(); touch(); } };
       $('cnew').onclick = () => { $('cnewbox').hidden = false; $('cn').value = $('cq').value; $('cn').focus(); };
       $('save').onclick = async () => {
         let newClient = null;
@@ -907,7 +1000,9 @@ const APP_VERSION = '1.4.3';
           const why = !t.q('.sz').value.trim() ? 'впишите размер' : !t.q('.gr').value ? 'выберите группу прайса' : !t.photos.length ? 'нужно хотя бы одно фото «до»' : '';
           if (why) { t.box.scrollIntoView({ block: 'start' }); return alert(no + why); }
         }
-        if (newClient && !act('client', '', newClient)) return;
+        if (f.querySelector('[data-busy]')) return toast('Фото ещё готовится, подождите секунду');
+        lock(true); saved = true;  // дальше нажатия не действуют, черновик не пишется
+        if (newClient && !act('client', '', newClient)) { saved = false; return lock(false); }
         const n = tires.length;
         const batch = n > 1 ? 'b-' + uuid() : '';
         const uids = [];
@@ -920,16 +1015,57 @@ const APP_VERSION = '1.4.3';
           });
           if (!ok) break;
           uids.push(uid);
-          await savePhotos(uid, 'до', t.photos);
+          try { await savePhotos(uid, 'до', t.photos); } catch (e) { alert('Фото не записались в память телефона: ' + e.message); }
         }
-        await saveAll();
-        if (!uids.length) return;
+        await saveAll().catch(() => {});
+        if (!uids.length) { saved = false; return lock(false); }
+        await dropDraft();
         toast(n > 1 ? 'Принято ' + shin(uids.length) + ' — партия' : 'Шина принята');
-        history.back();
-        setTimeout(() => batch ? go('batch', { b: batch }) : go('card', { uid: uids[0] }), 50);
+        leave(() => batch ? go('batch', { b: batch }) : go('card', { uid: uids[0] }));
         sync();
       };
       showSel();
+      // 1.4.4: черновик
+      const top = stack[stack.length - 1];
+      top.ask = 'Выйти из приёмки? Черновик останется в телефоне: откройте приёмку ещё раз, чтобы продолжить.';
+      let saved = false, ready = false, timer = 0, phKey = '';
+      const phSig = () => tires.map(t => t.photos.map(d => d.length).join(',')).join('|');
+      function saveDraft() {
+        clearTimeout(timer); timer = 0;
+        if (saved || !ready || !top.dirty) return;
+        const d = { t: Date.now(), client: client ? client.id : '', isNew: !client && !$('cnewbox').hidden, cn: $('cn').value, cp: $('cp').value, cm: $('cm').value, wait: $('wt').checked,
+          tires: tires.map(t => ({ v: ['.sz', '.gr', '.tr', '.sn', '.ap', '.nt'].map(s => t.q(s).value), dk: t.q('.dk').checked, touched: t.touched })) };
+        const sig = phSig();
+        const ph = sig === phKey ? Promise.resolve() : kvSet('draftPh', tires.map(t => t.photos.slice()));
+        phKey = sig;
+        return ph.then(() => saved ? 0 : kvSet('draft', d)).catch(() => {});
+      }
+      top.onTouch = () => { clearTimeout(timer); timer = setTimeout(saveDraft, 700); };
+      top.flush = saveDraft;
+      f.addEventListener('change', e => { if (e.target.type === 'checkbox' && top.dirty) top.onTouch(); });
+      (async () => {
+        let d = null, ph = null;
+        try { d = await kvGet('draft'); ph = d && await kvGet('draftPh'); } catch (e) {}
+        if (!f.isConnected) return;
+        if (d && d.tires && d.tires.length && !top.dirty) {
+          const nPh = (ph || []).reduce((s, x) => s + x.length, 0);
+          if (confirm('Есть незаконченная приёмка от ' + dt(d.t) + ': ' + shin(d.tires.length) + ', фото: ' + nPh + '.\nПродолжить её? Если нажать «Отмена», начнётся новая, а черновик сотрётся.')) {
+            tires.splice(0).forEach(t => t.box.remove());
+            d.tires.forEach((x, i) => {
+              const t = addTire(null, (ph || [])[i]);
+              ['.sz', '.gr', '.tr', '.sn', '.ap', '.nt'].forEach((s, k) => { t.q(s).value = x.v[k]; });
+              t.q('.dk').checked = x.dk; t.touched = x.touched;
+            });
+            client = st.clients[d.client] || null;
+            $('cnewbox').hidden = !d.isNew; $('cn').value = d.cn; $('cp').value = d.cp; if (d.isNew) $('cm').value = d.cm;
+            $('wt').checked = d.wait;
+            showSel();
+            phKey = phSig(); top.dirty = true;
+          } else await dropDraft();
+        }
+        ready = true;
+        if (top.dirty && !d) top.onTouch();
+      })();
     });
   }
 
@@ -1031,6 +1167,7 @@ const APP_VERSION = '1.4.3';
   function formAgree(c) {
     openForm('Согласование · ' + (c.num || ''), f => {
       f.innerHTML = clientLine(c) + (c.again ? '<div class="warn">Повторное согласование: скрытое повреждение</div>' : '') +
+        (L.paidOf(c) ? '<div class="warn">Клиент уже внёс: ' + rub(L.paidOf(c)) + '</div>' : '') +
         '<div class="hint">Можно поправить цены, если договорились с клиентом иначе.</div><div id="we"></div>' +
         '<button class="btn big ok" id="yes">✅ Клиент согласен</button>' +
         '<button class="btn big no" id="no">❌ Клиент отказался</button>' +
@@ -1067,9 +1204,11 @@ const APP_VERSION = '1.4.3';
       photoPicker($('phs'), photos, already, 5);
       $('save').onclick = async () => {
         if (!already && !photos.length) return alert('Нужно хотя бы одно фото «после»');
+        if (f.querySelector('[data-busy]')) return toast('Фото ещё готовится, подождите секунду');
         if (!act('done', c.uid, {})) return;
-        await savePhotos(c.uid, 'после', photos);
-        await saveAll(); back(); sync();
+        lock(true);
+        try { await savePhotos(c.uid, 'после', photos); } catch (e) { alert('Фото не записались в память телефона: ' + e.message); }
+        await saveAll().catch(() => {}); leave(); sync();
       };
     });
   }
@@ -1097,7 +1236,7 @@ const APP_VERSION = '1.4.3';
     openForm('Оплата · ' + (many ? shin(cs.length) : (c.num || '')), f => {
       const stk = L.kindOf(c) !== L.K.C;  // шина со склада под клиента: сумма — в 1С, здесь только отметка
       f.innerHTML = clientLine(c) + (stk ? '<div class="card">Шина со склада — отметьте оплату шины (сумма — в 1С)' : '<div class="card">К оплате: <b>' + rub(cs.reduce((s, x) => s + L.toPay(x), 0)) + '</b>') +
-        (many && !stk ? '<br><small>' + cs.map(x => esc(x.num || x.size) + ' — ' + rub(L.toPay(x))).join(', ') + '</small>' : '') + '</div><div class="lbl">Отметка</div>' +
+        (many && !stk ? '<br><small>' + cs.map(x => esc(x.num || x.size) + ' — ' + rub(L.toPay(x))).join(', ') + '</small>' : '') + (!stk && paidNote(cs) ? '<br><span class="warn">' + paidNote(cs) + '</span>' : '') + '</div><div class="lbl">Отметка</div>' +
         L.PAY.map(x => '<label class="chk"><input type="radio" name="pay" value="' + esc(x) + '"' + (pay0 === x ? ' checked' : '') + '> ' + esc(x) + '</label>').join('') +
         '<div class="lbl">Способ (если оплачено)</div>' +
         '<label class="chk"><input type="radio" name="mt" value=""' + (!mt0 ? ' checked' : '') + '> не указан</label>' +
@@ -1106,7 +1245,7 @@ const APP_VERSION = '1.4.3';
       $('save').onclick = () => {
         const p = { pay: f.querySelector('input[name=pay]:checked').value, method: f.querySelector('input[name=mt]:checked').value };
         if (!many) return submitForm('pay', c.uid, p);
-        if (actMany('pay', cs, () => p)) { saveAll(); back(); sync(); toast('Оплата отмечена'); }
+        if (actMany('pay', cs, () => p)) { saveAll(); leave(); sync(); toast('Оплата отмечена'); }
       };
     });
   }
@@ -1255,11 +1394,11 @@ const APP_VERSION = '1.4.3';
     if (!Array.isArray(cs)) cs = [cs];
     const c = cs[0];
     openForm('Выдача / отгрузка · ' + (cs.length > 1 ? shin(cs.length) : (c.num || '')), f => {
-      const unpaid = cs.filter(x => !L.paidOk(x));
+      const unpaid = cs.filter(x => !L.paidOk(x) || L.due(x) > 0);
       const paid = !unpaid.length;
       f.innerHTML = clientLine(c) +
-        cs.map(x => '<div class="card"><b>' + esc(x.num || '') + '</b> ' + esc([x.size, x.tire].filter(Boolean).join(' · ')) + (L.kindOf(x) === L.K.C ? '<br>К оплате: <b>' + rub(L.toPay(x)) + '</b> · ' : '<br>Оплата шины: ') + esc(x.pay) + '</div>').join('') +
-        (paid ? '' : '<div class="warn">⚠ Не оплачено: ' + shin(unpaid.length) + (L.kindOf(c) !== L.K.C ? '' : ' на ' + rub(unpaid.reduce((s, x) => s + L.toPay(x), 0))) + '. Отгрузка без оплаты будет отмечена в карточке, долг останется за клиентом.</div>' +
+        cs.map(x => '<div class="card"><b>' + esc(x.num || '') + '</b> ' + esc([x.size, x.tire].filter(Boolean).join(' · ')) + (L.kindOf(x) === L.K.C ? '<br>К оплате: <b>' + rub(L.toPay(x)) + '</b> · ' : '<br>Оплата шины: ') + esc(x.pay) + (L.kindOf(x) === L.K.C && paidNote([x]) ? '<br><span class="warn">' + paidNote([x]) + '</span>' : '') + '</div>').join('') +
+        (paid ? '' : '<div class="warn">⚠ Не оплачено: ' + shin(unpaid.length) + (L.kindOf(c) !== L.K.C ? '' : ' на ' + rub(unpaid.reduce((s, x) => s + L.due(x), 0))) + '. Отгрузка без оплаты будет отмечена в карточке, долг останется за клиентом.</div>' +
           '<label class="chk"><input type="checkbox" id="nopay"> Отгружаю без оплаты — согласовано с менеджером / руководителем</label>') +
         '<div class="lbl">Как отгружаем</div>' +
         '<div class="seg"><label><input type="radio" name="how" value="самовывоз" checked> Самовывоз (клиент забрал)</label>' +
@@ -1274,7 +1413,7 @@ const APP_VERSION = '1.4.3';
         if (how === 'ТК' && !$('tk').value.trim()) return alert('Впишите транспортную компанию');
         const p = { how: how, tk: $('tk').value.trim(), note: $('nt').value.trim() };
         if (cs.length === 1) return submitForm('issue', c.uid, p);
-        if (actMany('issue', cs, () => p)) { saveAll(); back(); sync(); toast('Отгружено'); }
+        if (actMany('issue', cs, () => p)) { saveAll(); leave(); sync(); toast('Отгружено'); }
       };
     });
   }
@@ -1355,7 +1494,7 @@ const APP_VERSION = '1.4.3';
           p.why = $('why').value.trim();
           if (!act('edit', c.uid, p)) return;
         }
-        saveAll(); toast('Исправлено'); back(); sync();
+        saveAll(); toast('Исправлено'); leave(); sync();
       };
       const ed0 = ed ? ed.get() : null;
     });
@@ -1424,6 +1563,7 @@ const APP_VERSION = '1.4.3';
           const r = t.res[Number(b.dataset.si)];
           t.q('.ar').value = r[0]; t.q('.sz').value = r[1]; t.q('.tr').value = r[2];
           t.extra = { store: r[3], depth: r[4], code0: r[5], foto: r[7] || '' };
+          touch();
           t.q('.sug').innerHTML = '';
           t.q('.tfoto').innerHTML = r[7] ? '<div class="lbl">Фото из 1С — та ли шина?</div>' + fotoHtml(r[7]) : '<div class="hint">У этой шины в 1С нет фото.</div>';
           if (r[6]) toast('Внимание: шина в заказе клиента ' + r[6]);
@@ -1466,7 +1606,8 @@ const APP_VERSION = '1.4.3';
           if (why) { t.box.scrollIntoView({ block: 'start' }); return alert(no + why); }
           if (artBusy(t.q('.ar').value).length && !confirm(no + 'артикул ' + t.q('.ar').value.trim() + ' уже в работе. Всё равно дать задание?')) return;
         }
-        if (newClient && !act('client', '', newClient)) return;
+        lock(true);
+        if (newClient && !act('client', '', newClient)) return lock(false);
         const cid = newClient ? newClient.id : client ? client.id : '';
         const n = tires.length, batch = n > 1 ? 'b-' + uuid() : '', uids = [];
         const payEl = f.querySelector('input[name=pay]:checked');
@@ -1480,11 +1621,10 @@ const APP_VERSION = '1.4.3';
           if (!ok) break;
           uids.push(uid);
         }
-        await saveAll();
-        if (!uids.length) return;
+        await saveAll().catch(() => {});
+        if (!uids.length) return lock(false);
         toast(n > 1 ? 'Задание: ' + shin(uids.length) + ' — партия' : 'Задание дано');
-        history.back();
-        setTimeout(() => batch ? go('batch', { b: batch }) : go('card', { uid: uids[0] }), 50);
+        leave(() => batch ? go('batch', { b: batch }) : go('card', { uid: uids[0] }));
         sync();
       };
     });
@@ -1500,8 +1640,7 @@ const APP_VERSION = '1.4.3';
       $('rep').onclick = () => {
         if (!act('decide', c.uid, { how: 'замена', note: $('nt').value.trim() })) return;
         saveAll(); sync();
-        history.back();
-        setTimeout(() => formTask({ kind: L.K.U, client: c.client, pay: c.pay }), 50);
+        leave(() => formTask({ kind: L.K.U, client: c.client, pay: c.pay }));
       };
       $('ref').onclick = () => { if (confirm('Клиенту — возврат денег? Задание закроется.')) submitForm('decide', c.uid, { how: 'возврат', note: $('nt').value.trim() }); };
     });
@@ -1547,7 +1686,7 @@ const APP_VERSION = '1.4.3';
       f.innerHTML = '<div class="hint">Обычно это значит, что шаг уже сделал другой человек, пока у вас не было интернета.</div>' +
         rejects.map(r => '<div class="card"><b>' + esc(r.what) + '</b> · ' + esc(r.num || r.size || '') + ' · ' + dt(r.t) + '<br><span class="bad">' + esc(r.err) + '</span></div>').join('') +
         '<button class="btn big" id="ok">Понятно</button>';
-      $('ok').onclick = async () => { rejects = []; await saveAll(); back(); };
+      $('ok').onclick = async () => { rejects = []; lock(true); await saveAll().catch(() => {}); leave(); };
     });
   }
 
@@ -1581,8 +1720,10 @@ const APP_VERSION = '1.4.3';
     const c = top.uid && st.cards[top.uid];
     if (t.dataset.act && c) return HANDLERS[t.dataset.act](c);
     if (t.dataset.cmt != null && c) {
-      const v = $('cmt').value.trim();
-      if (v) doAct('comment', c.uid, { text: v });
+      const inp = $('cmt'), v = inp.value.trim();
+      if (!v) return;
+      inp.value = '';  // иначе перерисовка вернёт уже отправленный текст
+      if (!doAct('comment', c.uid, { text: v })) inp.value = v;
     }
   });
 
@@ -1610,7 +1751,9 @@ const APP_VERSION = '1.4.3';
       if (e.data && e.data.open) { openFrom(e.data.open); sync(); }
     });
     sync();
-    setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 60000);
+    setInterval(() => { if (document.visibilityState === 'visible' && !busy) sync(); }, 60000);
+    // Свернули приложение (в том числе открылась камера) — записать черновик приёмки сразу.
+    document.addEventListener('visibilitychange', () => { const top = stack[stack.length - 1]; if (document.visibilityState === 'hidden' && top.flush) top.flush(); });
     window.addEventListener('online', sync);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
     if ('serviceWorker' in navigator && window.isSecureContext) {
