@@ -5,6 +5,7 @@
 //      партия шин (одна приёмка — несколько карточек с общим номером П-…; действия над партией = действия над каждой шиной).
 // 1.4: этап 2 «Склад» (концепция п. 4, 5, 5б): задание со склада — ходовой размер («склад») или шина под клиента;
 //      «Не могу найти» → нашлась / нет на складе; дела кладовщика «обновить 1С» (поле todo1c).
+// 1.4.4: сколько клиент уже внёс (paidSum): выросла сумма после оплаты — «предоплата» и доплата, а не «оплачено».
 var L = (function () {
   var S = {
     NEW: 'Принята — ждёт осмотра',
@@ -66,6 +67,19 @@ var L = (function () {
   function toPay(c) { return c.toPay != null ? num(c.toPay) : sumWorks(c.works, c.disc); }
   function discText(c) { var d = discOf(c.works, c.disc); return d ? ' (скидка 50% на 2-й и след. ремонты: −' + d + ' ₽)' : ''; }
   function paidOk(c) { return c.pay === 'оплачено' || c.pay === 'без оплаты'; }
+  // 1.4.4: сколько клиент уже внёс. У карточек до 1.4.4 поля paidSum нет — сумма берётся из отметки «Оплата: оплачено …» в истории.
+  function paidOf(c) {
+    if (c.paidSum != null) return num(c.paidSum);
+    if (c.pay !== 'оплачено') return 0;
+    var h = c.hist || [];
+    for (var i = h.length - 1; i >= 0; i--) {
+      var m = /^Оплата: оплачено.*сумма (\d+(?:\.\d+)?) ₽/.exec(String(h[i].what));
+      if (m && num(m[1]) > 0) return num(m[1]);
+    }
+    return toPay(c);
+  }
+  function due(c) { return c.pay === 'без оплаты' ? 0 : Math.max(0, toPay(c) - paidOf(c)); }                    // осталось доплатить
+  function overpaid(c) { return kindOf(c) === K.C ? Math.max(0, paidOf(c) - toPay(c)) : 0; }                    // вернуть клиенту
   function isFinal(c) { return FINAL.indexOf(c.status) >= 0; }
   function cleanWorks(ws) {
     return (ws || []).map(function (w) {
@@ -120,6 +134,21 @@ var L = (function () {
   function todo(c, a, what) { c.todo1c = what; c.todoT = a.t; }
   function afterPayCheck(c, a, who) {
     if (c.status === S.PAY && paidOk(c)) setStatus(c, c.outcome === 'утиль — оставляет' ? S.UTILIZED : S.ISSUE, a, who);
+  }
+
+  // 1.4.4: сумма изменилась, когда клиент уже платил. Стала больше — нужна доплата, меньше — вернуть разницу.
+  function rePay(c, a, who) {
+    if (kindOf(c) !== K.C || (c.pay !== 'оплачено' && !(c.pay === 'предоплата' && c.paidSum != null))) return;
+    var was = paidOf(c), now = toPay(c);
+    if (now > was) {
+      c.pay = 'предоплата';
+      c.paidSum = was || null;
+      log(c, a, who, was ? 'Сумма стала ' + now + ' ₽, внесено ' + was + ' ₽: нужна доплата ' + (now - was) + ' ₽'
+        : 'Оплату отметили раньше, чем согласовали сумму (' + now + ' ₽): проверьте и отметьте оплату ещё раз');
+    } else {
+      c.pay = 'оплачено';
+      if (now < was) log(c, a, who, 'Внесено ' + was + ' ₽, а к оплате ' + now + ' ₽: вернуть клиенту ' + (was - now) + ' ₽');
+    }
   }
 
   // state = { people: {id: человек}, clients: {id: клиент}, cards: {uid: шина} }
@@ -206,6 +235,7 @@ var L = (function () {
       if (['comment', 'edit', 'pay', 'c1'].indexOf(a.type) < 0) return 'Шина уже закрыта: «' + card.status + '»';
     }
     var ppl = card.people = card.people || {};
+    if (kd === K.C && card.paidSum == null && card.pay === 'оплачено') card.paidSum = paidOf(card);  // запомнить, пока сумма не изменилась
 
     switch (a.type) {
       case 'inspect':
@@ -250,9 +280,11 @@ var L = (function () {
           ppl.agreed = who.name;
           setStatus(card, S.QUEUE, a, who);
           log(card, a, who, 'Клиент согласен: ' + sumWorks(card.works, card.disc) + ' ₽' + discText(card));
+          rePay(card, a, who);
         } else {
           card.outcome = 'отказ';
           card.toPay = Math.max(0, num(p.sum));
+          rePay(card, a, who);
           if (card.toPay === 0) card.pay = 'без оплаты'; else if (card.pay === 'без оплаты') card.pay = 'не оплачено';
           setStatus(card, card.toPay === 0 || paidOk(card) ? S.ISSUE : S.PAY, a, who);
           log(card, a, who, 'Клиент отказался от ремонта' + (card.toPay ? ', к оплате ' + card.toPay + ' ₽' : ', без оплаты'));
@@ -260,6 +292,7 @@ var L = (function () {
         return '';
       case 'util':
         card.toPay = Math.max(0, num(p.sum));
+        rePay(card, a, who);
         if (p.leave) {
           card.outcome = 'утиль — оставляет';
           if (card.toPay === 0) card.pay = 'без оплаты';
@@ -307,10 +340,16 @@ var L = (function () {
         return '';
       case 'pay':
         if (PAY.indexOf(p.pay) < 0) return 'Неизвестная отметка оплаты';
+        var had = paidOf(card), full = toPay(card);
         card.pay = p.pay;
+        if (kd === K.C) {
+          if (p.pay === 'оплачено') card.paidSum = full;
+          else if (p.pay === 'предоплата') { if (had >= full || !had) card.paidSum = null; }
+          else card.paidSum = 0;
+        }
         card.method = METHODS.indexOf(p.method) >= 0 ? p.method : '';
         ppl.paid = who.name;
-        log(card, a, who, 'Оплата: ' + p.pay + (card.method ? ' (' + card.method + ')' : '') + (kd === K.C ? ', сумма ' + toPay(card) + ' ₽' : ''));
+        log(card, a, who, 'Оплата: ' + p.pay + (card.method ? ' (' + card.method + ')' : '') + (kd === K.C ? ', сумма ' + full + ' ₽' + (p.pay === 'оплачено' && had && had < full ? ', доплата ' + (full - had) + ' ₽' : '') : ''));
         if (card.unpaid && paidOk(card)) { card.unpaid = false; log(card, a, who, 'Долг за отгруженную шину закрыт'); }
         afterPayCheck(card, a, who);
         return '';
@@ -320,15 +359,16 @@ var L = (function () {
         var tk = str(p.tk, 200);
         if (how === 'ТК' && !tk) return 'Впишите транспортную компанию';
         card.ship = how === 'ТК' ? 'ТК: ' + tk : 'самовывоз';
+        if (card.pay === 'оплачено' && kd === K.C && due(card) > 0) card.pay = 'предоплата';  // оплатили до 1.4.4, потом сумма выросла
         card.unpaid = !paidOk(card);
         ppl.issued = who.name;
         setStatus(card, how === 'ТК' ? S.SENT : S.DONE, a, who);
         log(card, a, who, (how === 'ТК' ? 'Отправлена в ТК: ' + tk : 'Выдана клиенту (самовывоз)') +
-          (card.unpaid ? ' — БЕЗ ОПЛАТЫ, долг ' + toPay(card) + ' ₽ (' + card.pay + ')' : '') +
+          (card.unpaid ? ' — БЕЗ ОПЛАТЫ' + (kd === K.C ? ', долг ' + due(card) + ' ₽' : '') + ' (' + card.pay + ')' : '') +
           (str(p.note) ? ' — ' + str(p.note) : ''));
         return '';
       case 'edit':
-        var ch = [];
+        var ch = [], sum0 = toPay(card);
         Object.keys(EDIT_FIELDS).forEach(function (f) {
           if (!(f in p)) return;
           var nv = (f === 'disk' || f === 'wait') ? !!p[f] : str(p[f], f === 'note' ? 1000 : f === 'approx' ? 40 : 200);
@@ -364,6 +404,11 @@ var L = (function () {
         }
         if (!ch.length) return 'Ничего не изменилось';
         log(card, a, who, '✏ Исправлено: ' + ch.join('; ') + (str(p.why) ? ' — ' + str(p.why) : ''));
+        if (toPay(card) !== sum0 && !isFinal(card)) {
+          rePay(card, a, who);
+          if (kd === K.C && card.status === S.ISSUE && !paidOk(card)) setStatus(card, S.PAY, a, who);
+          else afterPayCheck(card, a, who);
+        }
         return '';
       // 1.4: шина не найдена на складе (концепция п. 5б)
       case 'lost':
@@ -477,6 +522,6 @@ var L = (function () {
 
   return { S: S, FINAL: FINAL, K: K, kindOf: kindOf, TODO1C: TODO1C, ROLES: ROLES, PAY: PAY, METHODS: METHODS, RULES: RULES, NAMES: NAMES,
     EDITORS: EDITORS, EDIT_FIELDS: EDIT_FIELDS, HOW: HOW, canShip: canShip,
-    has: has, anyRole: anyRole, num: num, sumWorks: sumWorks, discOf: discOf, montSum: montSum, toPay: toPay, paidOk: paidOk,
+    has: has, anyRole: anyRole, num: num, sumWorks: sumWorks, discOf: discOf, montSum: montSum, toPay: toPay, paidOk: paidOk, paidOf: paidOf, due: due, overpaid: overpaid,
     isFinal: isFinal, apply: apply, actionsFor: actionsFor, parsePrice: parsePrice, guessGroup: guessGroup };
 })();
